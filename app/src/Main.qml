@@ -287,7 +287,7 @@ ApplicationWindow {
             font: comboCtrl.font
             color: comboCtrl.enabled ? theme.foreground : win.mutedColor
             verticalAlignment: Text.AlignVCenter
-            horizontalAlignment: comboCtrl.mirrored ? Text.AlignRight : Text.AlignLeft
+            horizontalAlignment: Text.AlignLeft
             elide: Text.ElideRight
         }
         background: Rectangle {
@@ -1800,7 +1800,7 @@ ApplicationWindow {
                                             UiCombo {
                                                 id: localKindBox
                                                 objectName: "localKindBox"
-                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale))
+                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale), Math.ceil(implicitWidth))
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: ["override", "logbook", "device", "env"]
                                                 currentIndex: Math.max(0, model.indexOf(win.editKind))
@@ -1851,7 +1851,7 @@ ApplicationWindow {
                                             }
 
                                             UiCombo {
-                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale))
+                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale), Math.ceil(implicitWidth))
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: [
                                                     { key: "", label: qsTr("Link: none") },
