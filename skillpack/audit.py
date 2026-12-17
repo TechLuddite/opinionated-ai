@@ -142,16 +142,58 @@ def _resolve_env_paths(
     return home, droot, reg
 
 
-def _user_pack_local_dir(home_dir: Path, data_root: Path, pack_id: str, explicit_data_root: bool) -> Path:
-    """Match engine.local_dir_path() ($XDG_DATA_HOME/<pack_id> or ~/.local/share/<pack_id>) when possible."""
-    if not explicit_data_root:
+def _lookup_registered_local_db(registry_path: Path, pack_id: str) -> Path | None:
+    if not registry_path.is_file() or registry_path.is_symlink():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{registry_path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(packs)").fetchall()}
+        if "id" not in cols or "local_db" not in cols:
+            return None
+        row = conn.execute("SELECT local_db FROM packs WHERE id = ? LIMIT 1", (pack_id,)).fetchone()
+        if row and isinstance(row[0], str) and row[0].strip():
+            return _abs_no_deref(row[0].strip())
+        return None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _user_pack_local_dir(
+    home_dir: Path,
+    pack_id: str,
+    *,
+    env_prefix: str | None = None,
+    local_dir_name: str | None = None,
+    registry_path: Path | None = None,
+    explicit_home: bool = False,
+) -> Path:
+    """Resolve user-pack local dir preserving registered DBs and matching engine.local_dir_path() precedence."""
+    if registry_path is not None:
+        existing = _lookup_registered_local_db(registry_path, pack_id)
+        if existing is not None and (existing.exists() or existing.parent.exists()):
+            return _abs_no_deref(existing.parent)
+
+    ep = (env_prefix or _env_prefix_for_pack(pack_id)).strip()
+    if ep and ep != "OPINIONATED":
+        env_dir = os.environ.get(f"{ep}_LOCAL_DIR", "").strip()
+        if env_dir:
+            return engine._safe_expanduser(env_dir, "local directory")
+
+    shared_dir = os.environ.get("OPINIONATED_LOCAL_DIR", "").strip()
+    if shared_dir:
+        return engine._safe_expanduser(shared_dir, "local directory")
+
+    dname = (local_dir_name or pack_id).strip()
+    if not explicit_home:
         xdg = os.environ.get("XDG_DATA_HOME", "").strip()
         if xdg:
-            return _abs_no_deref(xdg) / pack_id
-        return home_dir / ".local" / "share" / pack_id
-    if data_root.name == "opinionated":
-        return data_root.parent / pack_id
-    return data_root / "packs" / pack_id / "local"
+            return engine._safe_expanduser(xdg, "XDG_DATA_HOME") / dname
+    return home_dir / ".local" / "share" / dname
 
 
 def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -277,6 +319,10 @@ def _read_safe_md_tree(
         kept_dirs = []
         for d in sorted(dirs):
             if d in {".git", "__pycache__", ".trash"}:
+                excluded_dir = cur_path / d
+                rel_dir = excluded_dir.relative_to(resolved_dir).as_posix() + "/"
+                non_md_paths.append(rel_dir)
+                warnings.append(f"skipped excluded directory {excluded_dir}")
                 continue
             cand = cur_path / d
             if cand.is_symlink():
@@ -325,12 +371,21 @@ def _read_safe_md_tree(
         if candidate not in used_names:
             return candidate
         stem = candidate[:-3] if candidate.endswith(".md") else candidate
-        return f"{stem}-{digest[:6]}.md"
+        for cand in (f"{stem}-{digest[:6]}.md", f"{stem}-{digest[:12]}.md"):
+            if cand not in used_names:
+                return cand
+        idx = 2
+        while True:
+            cand = f"{stem}-{digest[:6]}-{idx}.md"
+            if cand not in used_names:
+                return cand
+            idx += 1
 
-    raw_entries.sort(key=lambda item: (0 if item[1] == "SKILL.md" else 1, item[1]))
+    raw_entries.sort(key=lambda item: (0 if item[1] == "SKILL.md" else 1, item[1].count("/"), item[1]))
     for _fpath, rel, raw in raw_entries:
         digest = _sha256_bytes(raw)
         flat = _flatten_name(rel, digest)
+        assert flat not in docs, f"flattened collision on {flat}"
         used_names.add(flat)
         docs[flat] = raw.decode("utf-8")
         hashes[rel] = digest
@@ -420,12 +475,20 @@ def _classify_entry(
     for pr in pack_roots:
         proot = pr["pack_root"]
         if proot:
-            proot_path = Path(proot)
+            proot_p = Path(proot)
+            try:
+                proot_path = proot_p.resolve(strict=True) if proot_p.exists() else proot_p
+            except OSError:
+                proot_path = proot_p
             if res_path == proot_path or res_path.is_relative_to(proot_path):
                 return TIER_MANAGED, pr["id"], resolved, raw_target
 
     for prefix in os_stock_prefixes:
-        norm_pref = Path(os.path.abspath(prefix))
+        pref_p = Path(os.path.abspath(prefix))
+        try:
+            norm_pref = pref_p.resolve(strict=True) if pref_p.exists() else pref_p
+        except OSError:
+            norm_pref = pref_p
         if res_path == norm_pref or res_path.is_relative_to(norm_pref):
             return TIER_OS_STOCK, "", resolved, raw_target
 
@@ -998,50 +1061,44 @@ def sync_observed_pack(
     if collected:
         pack_cfg["default_skill"] = collected[0]["slug"]
 
-    with tempfile.TemporaryDirectory(dir=pack_dir, prefix=".stage-observed.") as td:
-        stage = Path(td)
-        skills_stage = stage / "skills"
-        skills_stage.mkdir()
-        for item in collected:
-            sdir = skills_stage / item["slug"]
-            sdir.mkdir()
-            for fn, content in item["docs"].items():
-                (sdir / fn).write_text(content, encoding="utf-8")
+    work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=".stage-observed."))
+    stage = work_dir / "stage"
+    skills_stage = stage / "skills"
+    skills_stage.mkdir(parents=True)
+    for item in collected:
+        sdir = skills_stage / item["slug"]
+        sdir.mkdir()
+        for fn, content in item["docs"].items():
+            (sdir / fn).write_text(content, encoding="utf-8")
 
-        cats_path = stage / "categories.json"
-        cats_path.write_text(json.dumps({
-            TIER_VENDOR: "Vendor Built-In Skills",
-            TIER_OS_STOCK: "OS Stock Skills",
-            TIER_PLUGIN: "Plugin-Managed Skills",
-            TIER_USER: "User Standalone Skills",
-        }), encoding="utf-8")
+    cats_path = stage / "categories.json"
+    cats_path.write_text(json.dumps({
+        TIER_VENDOR: "Vendor Built-In Skills",
+        TIER_OS_STOCK: "OS Stock Skills",
+        TIER_PLUGIN: "Plugin-Managed Skills",
+        TIER_USER: "User Standalone Skills",
+    }), encoding="utf-8")
 
-        corpus_path = stage / "problems.jsonl"
-        corpus_path.write_text("", encoding="utf-8")
+    corpus_path = stage / "problems.jsonl"
+    corpus_path.write_text("", encoding="utf-8")
 
-        staged_up = stage / "upstream.db"
-        build_summary = build_upstream.build(
-            corpus_path,
-            cats_path,
-            staged_up,
-            skills_dirs=[skills_stage],
-            pack=pack_cfg,
-            product_version="1.0.0",
-            git_commit="",
-        )
-        _finalize_headless_upstream(staged_up)
-        os.replace(staged_up, up_db)
-
-    build_summary["out"] = str(up_db)
-    build_summary["sha256"] = _sha256_bytes(up_db.read_bytes())
-    build_summary["size_bytes"] = up_db.stat().st_size
+    staged_up = stage / "upstream.db"
+    build_summary = build_upstream.build(
+        corpus_path,
+        cats_path,
+        staged_up,
+        skills_dirs=[skills_stage],
+        pack=pack_cfg,
+        product_version="1.0.0",
+        git_commit="",
+    )
+    _finalize_headless_upstream(staged_up)
 
     meta_for_local = {
         "pack_id": OBSERVED_PACK_ID,
         "local_dir_name": OBSERVED_PACK_ID,
     }
-    _ensure_local_db_initialized(up_db, local_dir, reg, meta_for_local)
-    _register_headless_pack(reg, OBSERVED_PACK_ID, OBSERVED_PACK_NAME, OBSERVED_PACK_DESC, up_db, local_db)
+    _ensure_local_db_initialized(staged_up, local_dir, reg, meta_for_local)
 
     snapshot_payload = {
         "schema_version": AUDIT_SCHEMA_VERSION,
@@ -1064,7 +1121,44 @@ def sync_observed_pack(
             for item in collected
         ],
     }
-    _atomic_write_text(manifest_path, json.dumps(snapshot_payload, indent=2) + "\n", mode=0o600)
+    snapshot_text = json.dumps(snapshot_payload, indent=2) + "\n"
+
+    had_prev_up = up_db.exists() and not up_db.is_symlink()
+    prev_up_backup = work_dir / "prev-upstream.db"
+    if had_prev_up:
+        shutil.copy2(up_db, prev_up_backup)
+
+    had_prev_manifest = manifest_path.exists() and not manifest_path.is_symlink()
+    prev_manifest_text = manifest_path.read_text(encoding="utf-8") if had_prev_manifest else ""
+
+    try:
+        os.replace(staged_up, up_db)
+        _atomic_write_text(manifest_path, snapshot_text, mode=0o600)
+        _register_headless_pack(reg, OBSERVED_PACK_ID, OBSERVED_PACK_NAME, OBSERVED_PACK_DESC, up_db, local_db)
+    except BaseException:
+        rollback_ok = True
+        try:
+            if had_prev_up and prev_up_backup.exists():
+                os.replace(prev_up_backup, up_db)
+            elif not had_prev_up and (up_db.exists() or up_db.is_symlink()):
+                up_db.unlink()
+        except OSError:
+            rollback_ok = False
+        try:
+            if had_prev_manifest:
+                _atomic_write_text(manifest_path, prev_manifest_text, mode=0o600)
+            elif not had_prev_manifest and (manifest_path.exists() or manifest_path.is_symlink()):
+                manifest_path.unlink()
+        except OSError:
+            rollback_ok = False
+        if rollback_ok:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(work_dir, ignore_errors=True)
+    build_summary["out"] = str(up_db)
+    build_summary["sha256"] = _sha256_bytes(up_db.read_bytes())
+    build_summary["size_bytes"] = up_db.stat().st_size
     result["build_summary"] = build_summary
     return result
 
@@ -1102,18 +1196,22 @@ def _matching_override_ids(slug: str, active_overrides: list[dict]) -> list[str]
 
 
 def _unified_text_diff(old_txt: str, cur_txt: str, fromfile: str, tofile: str, context_lines: int) -> str:
-    old_lines = old_txt.splitlines()
-    cur_lines = cur_txt.splitlines()
-    return "\n".join(
-        difflib.unified_diff(
-            old_lines,
-            cur_lines,
-            fromfile=fromfile,
-            tofile=tofile,
-            n=context_lines,
-            lineterm="",
-        )
-    )
+    old_lines = old_txt.splitlines(keepends=True)
+    cur_lines = cur_txt.splitlines(keepends=True)
+    out_lines: list[str] = []
+    for line in difflib.unified_diff(
+        old_lines,
+        cur_lines,
+        fromfile=fromfile,
+        tofile=tofile,
+        n=context_lines,
+    ):
+        if line.endswith("\n"):
+            out_lines.append(line[:-1])
+        else:
+            out_lines.append(line)
+            out_lines.append("\\ No newline at end of file")
+    return "\n".join(out_lines)
 
 
 def diff_observed_pack(
@@ -1321,7 +1419,14 @@ def init_user_pack(
         raise ValueError(f"pack_id {OBSERVED_PACK_ID!r} is reserved for the observed mirror pack")
 
     home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
-    local_dir = _user_pack_local_dir(home, droot, pack_id, explicit_data_root=(data_root is not None))
+    local_dir = _user_pack_local_dir(
+        home,
+        pack_id,
+        env_prefix=_env_prefix_for_pack(pack_id),
+        local_dir_name=pack_id,
+        registry_path=reg,
+        explicit_home=(home_dir is not None),
+    )
 
     pack_dir = droot / "packs" / pack_id
     src_dir = pack_dir / "source"
@@ -1505,35 +1610,71 @@ def import_skill_to_pack(
 
     prev_pack_json_text = pack_json.read_text(encoding="utf-8")
     pack_cfg = json.loads(prev_pack_json_text)
-    local_dir = _user_pack_local_dir(home, droot, pack_id, explicit_data_root=(data_root is not None))
+    local_dir = _user_pack_local_dir(
+        home,
+        pack_id,
+        env_prefix=pack_cfg.get("env_prefix"),
+        local_dir_name=pack_cfg.get("local_dir_name"),
+        registry_path=reg,
+        explicit_home=(home_dir is not None),
+    )
 
-    # Stage and store any previous skill directory outside src_dir/skills so build_upstream never scans backups.
-    with tempfile.TemporaryDirectory(dir=pack_dir, prefix=f".stage-import-{target_slug}.") as td:
-        work_dir = Path(td)
-        staged_skill = work_dir / "new-skill"
-        staged_skill.mkdir()
-        for fn, text in docs.items():
-            (staged_skill / fn).write_text(text, encoding="utf-8")
-            os.chmod(staged_skill / fn, 0o644)
+    # Stage and store backups outside src_dir/skills, preserving staging if rollback fails.
+    work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=f".stage-import-{target_slug}."))
+    staged_skill = work_dir / "new-skill"
+    staged_skill.mkdir()
+    for fn, text in docs.items():
+        (staged_skill / fn).write_text(text, encoding="utf-8")
+        os.chmod(staged_skill / fn, 0o644)
 
-        backup_skill = work_dir / "prev-skill"
-        had_existing = dest_skill_dir.exists()
-        if had_existing:
-            os.replace(dest_skill_dir, backup_skill)
+    backup_skill = work_dir / "prev-skill"
+    had_existing = dest_skill_dir.exists() or dest_skill_dir.is_symlink()
+    if had_existing:
+        os.replace(dest_skill_dir, backup_skill)
 
+    rendered_dir = pack_dir / "rendered"
+    backup_rendered = work_dir / "prev-rendered"
+    had_rendered = rendered_dir.exists()
+    if had_rendered:
+        shutil.copytree(rendered_dir, backup_rendered, symlinks=True)
+
+    try:
+        os.replace(staged_skill, dest_skill_dir)
+        if not pack_cfg.get("default_skill"):
+            pack_cfg["default_skill"] = target_slug
+            _atomic_write_text(pack_json, json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
+        built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
+    except BaseException:
+        rollback_ok = True
         try:
-            os.replace(staged_skill, dest_skill_dir)
-            if not pack_cfg.get("default_skill"):
-                pack_cfg["default_skill"] = target_slug
-                _atomic_write_text(pack_json, json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
-            built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
-        except BaseException:
-            if dest_skill_dir.exists():
-                shutil.rmtree(dest_skill_dir, ignore_errors=True)
+            if dest_skill_dir.exists() or dest_skill_dir.is_symlink():
+                if dest_skill_dir.is_symlink() or dest_skill_dir.is_file():
+                    dest_skill_dir.unlink()
+                else:
+                    shutil.rmtree(dest_skill_dir)
             if had_existing and backup_skill.exists():
                 os.replace(backup_skill, dest_skill_dir)
+        except OSError:
+            rollback_ok = False
+        try:
             _atomic_write_text(pack_json, prev_pack_json_text, mode=0o644)
-            raise
+        except OSError:
+            rollback_ok = False
+        try:
+            if had_rendered and backup_rendered.exists():
+                if rendered_dir.exists():
+                    failed_rendered = work_dir / "failed-rendered"
+                    os.replace(rendered_dir, failed_rendered)
+                os.replace(backup_rendered, rendered_dir)
+            elif not had_rendered and rendered_dir.exists():
+                shutil.rmtree(rendered_dir)
+        except OSError:
+            rollback_ok = False
+        if rollback_ok:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(work_dir, ignore_errors=True)
 
     res_payload.update(built)
     res_payload["meta_name"] = meta.get("name", target_slug)
@@ -1677,20 +1818,31 @@ def plan_cleanup(
     }
 
 
-def _rollback_displaced_records(completed: list[dict], batch_dir: Path) -> bool:
+def _rollback_displaced_records(records: list[dict], batch_dir: Path) -> bool:
     all_restored = True
-    for rec in reversed(completed):
+    for rec in reversed(records):
         dest = Path(rec["entry_path"])
         try:
             if rec.get("kind") == "symlink":
-                if not dest.exists() and not dest.is_symlink():
+                starget = rec.get("symlink_target") or ""
+                if dest.is_symlink():
+                    if os.readlink(dest) != starget:
+                        all_restored = False
+                elif dest.exists():
+                    all_restored = False
+                elif starget:
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(rec["symlink_target"], dest)
+                    os.symlink(starget, dest)
+                else:
+                    all_restored = False
             else:
                 bpath = batch_dir / rec["backup_rel"]
-                if bpath.exists() and not dest.exists():
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(bpath), str(dest))
+                if bpath.exists():
+                    if dest.exists() or dest.is_symlink():
+                        all_restored = False
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(bpath), str(dest))
         except OSError:
             all_restored = False
     return all_restored
@@ -1742,11 +1894,15 @@ def apply_cleanup(
     planned_records: list[dict] = []
     for idx, item in enumerate(plan["displaceable"]):
         src = _abs_no_deref(item["entry_path"])
+        if not (src.exists() or src.is_symlink()):
+            continue
         if item["is_symlink"]:
+            starget = os.readlink(src)
             planned_records.append({
                 **item,
                 "entry_path": str(src),
                 "kind": "symlink",
+                "symlink_target": starget,
                 "backup_rel": "",
             })
         else:
@@ -1781,32 +1937,34 @@ def apply_cleanup(
             if not (src.exists() or src.is_symlink()):
                 continue
             if rec["kind"] == "symlink":
-                target = os.readlink(src)
                 src.unlink()
-                completed.append({**rec, "symlink_target": target})
+                completed.append(rec)
             else:
                 backup_path = batch_dir / rec["backup_rel"]
                 shutil.move(str(src), str(backup_path))
                 completed.append(rec)
+
+        _atomic_write_text(
+            manifest_path,
+            json.dumps(
+                {
+                    "schema_version": AUDIT_SCHEMA_VERSION,
+                    "created_at": _now_utc_iso(),
+                    "status": "committed",
+                    "pack_id": pack_id or "*",
+                    "records": completed,
+                },
+                indent=2,
+            ) + "\n",
+            mode=0o600,
+        )
     except BaseException:
-        if _rollback_displaced_records(completed, batch_dir):
+        rollback_ok = _rollback_displaced_records(planned_records, batch_dir)
+        has_backups = any(p.name != "manifest.json" for p in batch_dir.iterdir()) if batch_dir.exists() else False
+        if rollback_ok and not has_backups:
             shutil.rmtree(batch_dir, ignore_errors=True)
         raise
 
-    _atomic_write_text(
-        manifest_path,
-        json.dumps(
-            {
-                "schema_version": AUDIT_SCHEMA_VERSION,
-                "created_at": _now_utc_iso(),
-                "status": "committed",
-                "pack_id": pack_id or "*",
-                "records": completed,
-            },
-            indent=2,
-        ) + "\n",
-        mode=0o600,
-    )
     return {
         "apply": True,
         "batch_dir": str(batch_dir),
@@ -1827,12 +1985,17 @@ def restore_cleanup(
         raise FileNotFoundError(f"cleanup manifest not found: {mpath}")
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     batch_dir = mpath.parent
+    mstatus = manifest.get("status")
+    if mstatus not in (None, "committed", "in-progress"):
+        raise ValueError(f"unsupported cleanup manifest status: {mstatus!r}")
     records = manifest.get("records")
     if not isinstance(records, list):
         raise ValueError(f"invalid manifest records in {mpath}")
 
-    # Preflight every record before mutating any destination path.
+    # Preflight every record before mutating any destination path, rejecting conflicts/duplicates.
     validated_entries: list[tuple[dict, Path]] = []
+    seen_dests: list[Path] = []
+    seen_backups: set[str] = set()
     for rec in records:
         if not isinstance(rec, dict):
             raise ValueError("manifest record must be an object")
@@ -1843,23 +2006,43 @@ def restore_cleanup(
         if not os.path.isabs(raw_dest):
             raise ValueError(f"refusing relative entry_path in manifest: {raw_dest!r}")
         dest = Path(raw_dest)
-        if (dest.exists() or dest.is_symlink()) and not force:
-            raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
+        norm_dest = Path(os.path.normpath(raw_dest))
+        for prev in seen_dests:
+            if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest):
+                raise ValueError(f"conflicting duplicate/overlapping entry_path in manifest: {raw_dest!r}")
+        seen_dests.append(norm_dest)
+
         kind = rec.get("kind")
         if kind == "symlink":
             starget = rec.get("symlink_target")
             if not isinstance(starget, str) or not starget:
                 raise ValueError(f"manifest symlink record missing symlink_target for {dest}")
             _validate_no_nul(starget, "symlink_target")
+            if mstatus == "in-progress" and dest.is_symlink() and os.readlink(dest) == starget:
+                continue
         elif kind == "directory":
             rel = str(rec.get("backup_rel") or "")
             if not rel or "/" in rel or "\\" in rel or rel in {".", ".."}:
                 raise ValueError(f"invalid backup_rel in manifest: {rel!r}")
+            if rel in seen_backups:
+                raise ValueError(f"duplicate backup_rel in manifest: {rel!r}")
+            seen_backups.add(rel)
             bpath = batch_dir / rel
+            if bpath.is_symlink():
+                raise ValueError(f"refusing symlinked backup directory in manifest: {bpath}")
+            if mstatus == "in-progress" and not bpath.exists() and dest.exists() and not dest.is_symlink():
+                continue
+            if (dest.exists() or dest.is_symlink()) and not force:
+                raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
             if not bpath.is_dir():
                 raise FileNotFoundError(f"backup directory missing: {bpath}")
+            validated_entries.append((rec, dest))
+            continue
         else:
             raise ValueError(f"invalid cleanup record kind: {kind!r}")
+
+        if (dest.exists() or dest.is_symlink()) and not force:
+            raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
         validated_entries.append((rec, dest))
 
     restored: list[str] = []
