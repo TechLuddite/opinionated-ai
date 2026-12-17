@@ -165,11 +165,11 @@ ApplicationWindow {
         property bool destructive: false
         property bool compact: false
 
-        implicitHeight: Math.max(compact ? 30 : 36, Math.round((compact ? 28 : 34) * theme.textScale))
+        implicitHeight: Math.max(compact ? 26 : 30, Math.round((compact ? 24 : 28) * theme.textScale))
         topPadding: 0
         bottomPadding: 0
-        leftPadding: compact ? 10 : 14
-        rightPadding: compact ? 10 : 14
+        leftPadding: compact ? 8 : 11
+        rightPadding: compact ? 8 : 11
         topInset: 0
         bottomInset: 0
         leftInset: 0
@@ -214,6 +214,54 @@ ApplicationWindow {
                 return theme.foreground
             }
             opacity: ctrl.enabled ? 1.0 : 0.65
+        }
+    }
+
+    component UiField: TextField {
+        id: fieldCtrl
+        implicitHeight: Math.max(28, Math.round(26 * theme.textScale))
+        topPadding: 4
+        bottomPadding: 4
+        leftPadding: 10
+        rightPadding: 10
+        topInset: 0
+        bottomInset: 0
+        leftInset: 0
+        rightInset: 0
+        verticalAlignment: TextInput.AlignVCenter
+        selectByMouse: true
+        font.family: theme.fontFamily
+        font.pixelSize: win.px(11)
+        color: theme.foreground
+        placeholderTextColor: win.mutedColor
+        background: Rectangle {
+            radius: Math.min(5, theme.radius)
+            color: fieldCtrl.readOnly
+                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04)
+                : win.surfaceColor
+            border.width: (!fieldCtrl.readOnly && fieldCtrl.activeFocus) ? 2 : 1
+            border.color: (!fieldCtrl.readOnly && fieldCtrl.activeFocus) ? theme.accent : win.subtleBorder
+        }
+    }
+
+    component UiCombo: ComboBox {
+        id: comboCtrl
+        implicitHeight: Math.max(28, Math.round(26 * theme.textScale))
+        topPadding: 3
+        bottomPadding: 3
+        leftPadding: 10
+        rightPadding: 28
+        topInset: 0
+        bottomInset: 0
+        leftInset: 0
+        rightInset: 0
+        font.family: theme.fontFamily
+        font.pixelSize: win.px(11)
+        background: Rectangle {
+            radius: Math.min(5, theme.radius)
+            color: win.surfaceColor
+            border.width: comboCtrl.activeFocus ? 2 : 1
+            border.color: comboCtrl.activeFocus ? theme.accent : win.subtleBorder
         }
     }
 
@@ -534,35 +582,35 @@ ApplicationWindow {
             // Top toolbar
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: headerCol.implicitHeight + 20
+                Layout.preferredHeight: headerCol.implicitHeight + 12
                 color: win.surfaceColor
 
                 ColumnLayout {
                     id: headerCol
                     anchors.fill: parent
-                    anchors.leftMargin: 16
-                    anchors.rightMargin: 16
-                    anchors.topMargin: 10
-                    anchors.bottomMargin: 10
-                    spacing: 8
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 6
+                    spacing: 4
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 12
+                        spacing: 10
 
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 2
+                            spacing: 1
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 8
+                                spacing: 6
 
                                 Label {
                                     text: qsTr("Opinionated AI")
                                     textFormat: Text.PlainText
-                                    font.pixelSize: win.px(15)
+                                    font.pixelSize: win.px(14)
                                     font.weight: Font.DemiBold
                                     font.letterSpacing: 0.3
                                     color: theme.foreground
@@ -575,12 +623,11 @@ ApplicationWindow {
                                     color: win.healthColor(backend.packStatus.health || "healthy")
                                 }
 
-                                ComboBox {
+                                UiCombo {
                                     id: packSelector
                                     objectName: "packSelector"
                                     visible: backend.packs.length > 1
                                     Layout.preferredWidth: 160
-                                    implicitHeight: 32
                                     model: backend.packs
                                     textRole: "name"
                                     function activePackIndex() {
@@ -727,10 +774,10 @@ ApplicationWindow {
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 12
-                                spacing: 10
+                                anchors.margins: 8
+                                spacing: 6
 
-                                TextField {
+                                UiField {
                                     id: upstreamSearchField
                                     objectName: "upstreamSearch"
                                     Layout.fillWidth: true
@@ -742,10 +789,11 @@ ApplicationWindow {
                                 // Source section buttons (Corpus / Skills / Assets)
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 6
+                                    spacing: 4
 
                                     UiBtn {
                                         Layout.fillWidth: true
+                                        compact: true
                                         visible: backend.hasProblems
                                         text: qsTr("Corpus")
                                         accentFill: backend.upstreamSection === "corpus"
@@ -754,6 +802,7 @@ ApplicationWindow {
                                     }
                                     UiBtn {
                                         Layout.fillWidth: true
+                                        compact: true
                                         visible: backend.hasSkills
                                         text: qsTr("Skills")
                                         accentFill: backend.upstreamSection === "skills"
@@ -762,6 +811,7 @@ ApplicationWindow {
                                     }
                                     UiBtn {
                                         Layout.fillWidth: true
+                                        compact: true
                                         visible: backend.hasAssets
                                         text: qsTr("Assets")
                                         accentFill: backend.upstreamSection === "assets"
@@ -774,9 +824,9 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     visible: backend.upstreamSection === "corpus" && backend.hasProblems
-                                    spacing: 8
+                                    spacing: 6
 
-                                    ComboBox {
+                                    UiCombo {
                                         Layout.fillWidth: true
                                         model: backend.upstreamCategories
                                         textRole: "label"
@@ -793,7 +843,7 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    ComboBox {
+                                    UiCombo {
                                         Layout.preferredWidth: 140
                                         model: [
                                             { key: "", label: qsTr("All status") },
@@ -826,14 +876,14 @@ ApplicationWindow {
                                         objectName: "upstreamList"
                                         anchors.fill: parent
                                         clip: true
-                                        spacing: 3
+                                        spacing: 2
                                         model: backend.upstreamItems
                                         delegate: Rectangle {
                                             id: upRow
                                             required property int index
                                             required property var modelData
                                             width: ListView.view.width
-                                            height: Math.max(54, Math.round(50 * theme.textScale))
+                                            height: Math.max(46, Math.round(42 * theme.textScale))
                                             radius: Math.min(4, theme.radius)
                                             color: modelData.id === backend.selectedUpstreamId
                                                 ? win.selectedRowBg
@@ -843,9 +893,9 @@ ApplicationWindow {
 
                                             RowLayout {
                                                 anchors.fill: parent
-                                                anchors.leftMargin: 10
-                                                anchors.rightMargin: 10
-                                                spacing: 8
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                spacing: 6
 
                                                 Rectangle {
                                                     Layout.preferredWidth: 8
@@ -857,7 +907,7 @@ ApplicationWindow {
                                                 ColumnLayout {
                                                     Layout.fillWidth: true
                                                     Layout.minimumWidth: 0
-                                                    spacing: 3
+                                                    spacing: 1
 
                                                     Label {
                                                         Layout.fillWidth: true
@@ -923,12 +973,12 @@ ApplicationWindow {
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 18
-                                spacing: 12
+                                anchors.margins: 12
+                                spacing: 8
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    spacing: 6
                                     visible: !!backend.selectedUpstream.id
 
                                     UiBtn {
@@ -983,7 +1033,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
-                                    contentHeight: upDetailCol.implicitHeight + 12
+                                    contentHeight: upDetailCol.implicitHeight + 8
                                     clip: true
                                     visible: !!backend.selectedUpstream.id
                                     ScrollBar.vertical: ScrollBar {}
@@ -991,7 +1041,7 @@ ApplicationWindow {
                                     ColumnLayout {
                                         id: upDetailCol
                                         width: parent.width
-                                        spacing: 12
+                                        spacing: 8
 
                                         Label {
                                             objectName: "upstreamDetailTitle"
@@ -999,7 +1049,7 @@ ApplicationWindow {
                                             text: backend.selectedUpstream.title || ""
                                             textFormat: Text.PlainText
                                             wrapMode: Text.Wrap
-                                            font.pixelSize: win.px(17)
+                                            font.pixelSize: win.px(16)
                                             font.weight: Font.DemiBold
                                             font.letterSpacing: 0.1
                                             color: theme.foreground
@@ -1007,7 +1057,7 @@ ApplicationWindow {
 
                                         Flow {
                                             Layout.fillWidth: true
-                                            spacing: 6
+                                            spacing: 5
                                             visible: backend.selectedUpstream.kind === "corpus"
 
                                             Repeater {
@@ -1025,8 +1075,8 @@ ApplicationWindow {
                                                     radius: Math.min(4, theme.radius)
                                                     color: win.surfaceColor
                                                     border.color: win.subtleBorder
-                                                    implicitWidth: pillLbl.implicitWidth + 14
-                                                    implicitHeight: Math.max(24, win.px(21))
+                                                    implicitWidth: pillLbl.implicitWidth + 12
+                                                    implicitHeight: Math.max(20, win.px(19))
                                                     Label {
                                                         id: pillLbl
                                                         anchors.centerIn: parent
@@ -1046,13 +1096,13 @@ ApplicationWindow {
                                             color: Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.08)
                                             border.color: Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.65)
                                             border.width: 1
-                                            implicitHeight: dangerCol.implicitHeight + 22
+                                            implicitHeight: dangerCol.implicitHeight + 16
 
                                             ColumnLayout {
                                                 id: dangerCol
                                                 anchors.fill: parent
-                                                anchors.margins: 11
-                                                spacing: 5
+                                                anchors.margins: 8
+                                                spacing: 4
                                                 Label {
                                                     text: qsTr("DANGER")
                                                     textFormat: Text.PlainText
@@ -1092,13 +1142,13 @@ ApplicationWindow {
                                             color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.07)
                                             border.color: Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.5)
                                             border.width: 1
-                                            implicitHeight: linkedCol.implicitHeight + 22
+                                            implicitHeight: linkedCol.implicitHeight + 16
 
                                             ColumnLayout {
                                                 id: linkedCol
                                                 anchors.fill: parent
-                                                anchors.margins: 11
-                                                spacing: 8
+                                                anchors.margins: 8
+                                                spacing: 5
                                                 Label {
                                                     text: qsTr("Linked Local Entries")
                                                     textFormat: Text.PlainText
@@ -1137,7 +1187,7 @@ ApplicationWindow {
                                         ColumnLayout {
                                             Layout.fillWidth: true
                                             visible: backend.selectedUpstream.kind === "corpus"
-                                            spacing: 10
+                                            spacing: 6
 
                                             Label {
                                                 text: qsTr("SYMPTOM")
@@ -1244,12 +1294,12 @@ ApplicationWindow {
                                                 radius: Math.min(6, theme.radius)
                                                 color: win.surfaceColor
                                                 border.color: win.subtleBorder
-                                                implicitHeight: (win.upstreamRendered ? fixText.implicitHeight : fixTextRaw.implicitHeight) + 22
+                                                implicitHeight: (win.upstreamRendered ? fixText.implicitHeight : fixTextRaw.implicitHeight) + 16
                                                 TextEdit {
                                                     id: fixText
                                                     objectName: "fixText"
                                                     anchors.fill: parent
-                                                    anchors.margins: 11
+                                                    anchors.margins: 8
                                                     visible: win.upstreamRendered
                                                     readOnly: true
                                                     selectByMouse: true
@@ -1267,7 +1317,7 @@ ApplicationWindow {
                                                     id: fixTextRaw
                                                     objectName: "fixTextRaw"
                                                     anchors.fill: parent
-                                                    anchors.margins: 11
+                                                    anchors.margins: 8
                                                     visible: !win.upstreamRendered
                                                     readOnly: true
                                                     selectByMouse: true
@@ -1346,13 +1396,13 @@ ApplicationWindow {
                                             radius: Math.min(6, theme.radius)
                                             color: win.surfaceColor
                                             border.color: win.subtleBorder
-                                            implicitHeight: (win.upstreamRendered ? bodyPreview.implicitHeight : bodyPreviewRaw.implicitHeight) + 22
+                                            implicitHeight: (win.upstreamRendered ? bodyPreview.implicitHeight : bodyPreviewRaw.implicitHeight) + 16
 
                                             TextEdit {
                                                 id: bodyPreview
                                                 objectName: "bodyPreview"
                                                 anchors.fill: parent
-                                                anchors.margins: 11
+                                                anchors.margins: 8
                                                 visible: win.upstreamRendered
                                                 readOnly: true
                                                 selectByMouse: true
@@ -1376,7 +1426,7 @@ ApplicationWindow {
                                                 id: bodyPreviewRaw
                                                 objectName: "bodyPreviewRaw"
                                                 anchors.fill: parent
-                                                anchors.margins: 11
+                                                anchors.margins: 8
                                                 visible: !win.upstreamRendered
                                                 readOnly: true
                                                 selectByMouse: true
@@ -1422,14 +1472,14 @@ ApplicationWindow {
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 12
-                                spacing: 10
+                                anchors.margins: 8
+                                spacing: 6
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    spacing: 6
 
-                                    TextField {
+                                    UiField {
                                         id: localSearchField
                                         objectName: "localSearch"
                                         Layout.fillWidth: true
@@ -1492,14 +1542,14 @@ ApplicationWindow {
                                         objectName: "localList"
                                         anchors.fill: parent
                                         clip: true
-                                        spacing: 3
+                                        spacing: 2
                                         model: backend.localItems
                                         delegate: Rectangle {
                                             id: locRow
                                             required property int index
                                             required property var modelData
                                             width: ListView.view.width
-                                            height: Math.max(54, Math.round(50 * theme.textScale))
+                                            height: Math.max(46, Math.round(42 * theme.textScale))
                                             radius: Math.min(4, theme.radius)
                                             color: (!win.localEditingNew && modelData.id === backend.selectedLocalId)
                                                 ? win.selectedRowBg
@@ -1509,11 +1559,11 @@ ApplicationWindow {
 
                                             ColumnLayout {
                                                 anchors.fill: parent
-                                                anchors.leftMargin: 10
-                                                anchors.rightMargin: 10
-                                                anchors.topMargin: 6
-                                                anchors.bottomMargin: 6
-                                                spacing: 3
+                                                anchors.leftMargin: 8
+                                                anchors.rightMargin: 8
+                                                anchors.topMargin: 4
+                                                anchors.bottomMargin: 4
+                                                spacing: 1
 
                                                 Label {
                                                     Layout.fillWidth: true
@@ -1588,12 +1638,12 @@ ApplicationWindow {
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.margins: 18
-                                spacing: 12
+                                anchors.margins: 12
+                                spacing: 8
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    spacing: 6
 
                                     UiBtn {
                                         visible: win.compactWidth
@@ -1698,27 +1748,24 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
-                                    contentHeight: editorForm.implicitHeight + 24
+                                    contentHeight: editorForm.implicitHeight + 12
                                     clip: true
                                     ScrollBar.vertical: ScrollBar {}
 
                                     ColumnLayout {
                                         id: editorForm
                                         width: parent.width
-                                        spacing: 14
+                                        spacing: 8
                                         enabled: win.localEditorActive
-
-                                        // Top spacer so Material's floating placeholder never clips at y=0
-                                        Item { Layout.preferredHeight: 6 }
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 10
+                                            spacing: 8
 
-                                            ComboBox {
+                                            UiCombo {
                                                 id: localKindBox
                                                 objectName: "localKindBox"
-                                                Layout.preferredWidth: 150
+                                                Layout.preferredWidth: 140
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: ["override", "logbook", "device", "env"]
                                                 currentIndex: Math.max(0, model.indexOf(win.editKind))
@@ -1728,7 +1775,7 @@ ApplicationWindow {
                                                 }
                                             }
 
-                                            TextField {
+                                            UiField {
                                                 id: localIdField
                                                 objectName: "localIdField"
                                                 Layout.fillWidth: true
@@ -1740,7 +1787,7 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        TextField {
+                                        UiField {
                                             id: localTitleField
                                             objectName: "localTitleField"
                                             Layout.fillWidth: true
@@ -1751,9 +1798,9 @@ ApplicationWindow {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 10
+                                            spacing: 8
 
-                                            TextField {
+                                            UiField {
                                                 objectName: "sourceSlugField"
                                                 Layout.fillWidth: true
                                                 Layout.alignment: Qt.AlignVCenter
@@ -1768,8 +1815,8 @@ ApplicationWindow {
                                                 }
                                             }
 
-                                            ComboBox {
-                                                Layout.preferredWidth: 150
+                                            UiCombo {
+                                                Layout.preferredWidth: 140
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: [
                                                     { key: "", label: qsTr("Link: none") },
@@ -1807,7 +1854,7 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        TextField {
+                                        UiField {
                                             Layout.fillWidth: true
                                             visible: win.editKind === "override"
                                             placeholderText: qsTr("Supersedes (commands, tools, or slugs)")
@@ -1817,16 +1864,16 @@ ApplicationWindow {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 10
+                                            spacing: 8
 
-                                            TextField {
+                                            UiField {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 3
                                                 placeholderText: qsTr("Summary (optional)")
                                                 text: win.editSummary
                                                 onTextEdited: { win.editSummary = text; win.editDirty = true }
                                             }
-                                            TextField {
+                                            UiField {
                                                 Layout.fillWidth: true
                                                 Layout.preferredWidth: 2
                                                 placeholderText: qsTr("Tags (space or comma separated)")
@@ -1837,7 +1884,7 @@ ApplicationWindow {
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 8
+                                            spacing: 6
 
                                             Label {
                                                 Layout.fillWidth: true
@@ -1861,8 +1908,8 @@ ApplicationWindow {
                                         // Cleanly framed multiline body editor (static inner placeholder so Material never floats it over the border)
                                         Rectangle {
                                             Layout.fillWidth: true
-                                            Layout.minimumHeight: 260
-                                            implicitHeight: Math.max(260, (win.localBodyPreviewMode ? localBodyPreview.implicitHeight : localBodyField.implicitHeight) + 24)
+                                            Layout.minimumHeight: 200
+                                            implicitHeight: Math.max(200, (win.localBodyPreviewMode ? localBodyPreview.implicitHeight : localBodyField.implicitHeight) + 16)
                                             radius: Math.min(6, theme.radius)
                                             color: win.surfaceColor
                                             border.width: (!win.localBodyPreviewMode && localBodyField.activeFocus) ? 2 : 1
@@ -1872,7 +1919,7 @@ ApplicationWindow {
                                                 anchors.left: parent.left
                                                 anchors.right: parent.right
                                                 anchors.top: parent.top
-                                                anchors.margins: 12
+                                                anchors.margins: 8
                                                 visible: !win.localBodyPreviewMode && localBodyField.text.length === 0
                                                 text: qsTr("Body (commands, rules, notes, or cloned guide)")
                                                 textFormat: Text.PlainText
@@ -1888,10 +1935,10 @@ ApplicationWindow {
                                                 objectName: "localBodyField"
                                                 anchors.fill: parent
                                                 visible: !win.localBodyPreviewMode
-                                                topPadding: 12
-                                                bottomPadding: 12
-                                                leftPadding: 12
-                                                rightPadding: 12
+                                                topPadding: 8
+                                                bottomPadding: 8
+                                                leftPadding: 8
+                                                rightPadding: 8
                                                 background: Item {}
                                                 wrapMode: TextArea.Wrap
                                                 font.family: theme.fontFamily
@@ -1910,7 +1957,7 @@ ApplicationWindow {
                                                 id: localBodyPreview
                                                 objectName: "localBodyPreview"
                                                 anchors.fill: parent
-                                                anchors.margins: 12
+                                                anchors.margins: 8
                                                 visible: win.localBodyPreviewMode
                                                 readOnly: true
                                                 selectByMouse: true
@@ -1934,22 +1981,22 @@ ApplicationWindow {
                 Item {
                     Flickable {
                         anchors.fill: parent
-                        anchors.margins: 18
+                        anchors.margins: 12
                         contentWidth: width
-                        contentHeight: maintCol.implicitHeight + 12
+                        contentHeight: maintCol.implicitHeight + 8
                         clip: true
                         ScrollBar.vertical: ScrollBar {}
 
                         ColumnLayout {
                             id: maintCol
                             width: parent.width
-                            spacing: 14
+                            spacing: 10
 
                             GridLayout {
                                 Layout.fillWidth: true
                                 columns: win.compactWidth ? 1 : 2
-                                columnSpacing: 12
-                                rowSpacing: 12
+                                columnSpacing: 8
+                                rowSpacing: 8
 
                                 // Upstream DB card
                                 Rectangle {
@@ -1958,13 +2005,13 @@ ApplicationWindow {
                                     radius: Math.min(6, theme.radius)
                                     color: win.surfaceColor
                                     border.color: win.subtleBorder
-                                    implicitHeight: upCard.implicitHeight + 26
+                                    implicitHeight: upCard.implicitHeight + 20
 
                                     ColumnLayout {
                                         id: upCard
                                         anchors.fill: parent
-                                        anchors.margins: 13
-                                        spacing: 7
+                                        anchors.margins: 10
+                                        spacing: 5
 
                                         RowLayout {
                                             Layout.fillWidth: true
@@ -2051,13 +2098,13 @@ ApplicationWindow {
                                     radius: Math.min(6, theme.radius)
                                     color: win.surfaceColor
                                     border.color: win.subtleBorder
-                                    implicitHeight: locCard.implicitHeight + 26
+                                    implicitHeight: locCard.implicitHeight + 20
 
                                     ColumnLayout {
                                         id: locCard
                                         anchors.fill: parent
-                                        anchors.margins: 13
-                                        spacing: 7
+                                        anchors.margins: 10
+                                        spacing: 5
 
                                         Label {
                                             text: qsTr("Local Store (Read-Write) & Install")
@@ -2106,7 +2153,7 @@ ApplicationWindow {
                             // Maintenance actions
                             Flow {
                                 Layout.fillWidth: true
-                                spacing: 8
+                                spacing: 6
 
                                 UiBtn {
                                     objectName: "verifyHashBtn"
@@ -2178,13 +2225,13 @@ ApplicationWindow {
                                 radius: Math.min(6, theme.radius)
                                 color: win.surfaceColor
                                 border.color: win.subtleBorder
-                                implicitHeight: packsCol.implicitHeight + 26
+                                implicitHeight: packsCol.implicitHeight + 20
 
                                 ColumnLayout {
                                     id: packsCol
                                     anchors.fill: parent
-                                    anchors.margins: 13
-                                    spacing: 8
+                                    anchors.margins: 10
+                                    spacing: 6
 
                                     Label {
                                         text: qsTr("Registered Opinionated AI Packs (%1)").arg(backend.packs.length)
@@ -2240,17 +2287,17 @@ ApplicationWindow {
                             // Live backend command output log
                             Rectangle {
                                 Layout.fillWidth: true
-                                Layout.minimumHeight: 180
+                                Layout.minimumHeight: 150
                                 radius: Math.min(6, theme.radius)
                                 color: win.surfaceColor
                                 border.color: win.subtleBorder
-                                implicitHeight: Math.max(180, logCol.implicitHeight + 26)
+                                implicitHeight: Math.max(150, logCol.implicitHeight + 20)
 
                                 ColumnLayout {
                                     id: logCol
                                     anchors.fill: parent
-                                    anchors.margins: 13
-                                    spacing: 8
+                                    anchors.margins: 10
+                                    spacing: 6
 
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -2357,16 +2404,16 @@ ApplicationWindow {
 
         ColumnLayout {
             implicitWidth: 440
-            spacing: 12
+            spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            TextField { id: packNameField; Layout.fillWidth: true; placeholderText: qsTr("Pack display name (e.g. Luddite Scout)") }
-            TextField { id: packIdField; Layout.fillWidth: true; placeholderText: qsTr("Pack ID (optional slug)") }
-            TextField { id: packUpField; Layout.fillWidth: true; placeholderText: qsTr("Path to read-only upstream.db") }
-            TextField { id: packLocField; Layout.fillWidth: true; placeholderText: qsTr("Path to writable local.db") }
-            TextField { id: packCliField; Layout.fillWidth: true; placeholderText: qsTr("Path to CLI script (optional)") }
-            TextField { id: packRepoField; Layout.fillWidth: true; placeholderText: qsTr("Upstream GitHub owner/repo (optional)") }
+            UiField { id: packNameField; Layout.fillWidth: true; placeholderText: qsTr("Pack display name (e.g. Luddite Scout)") }
+            UiField { id: packIdField; Layout.fillWidth: true; placeholderText: qsTr("Pack ID (optional slug)") }
+            UiField { id: packUpField; Layout.fillWidth: true; placeholderText: qsTr("Path to read-only upstream.db") }
+            UiField { id: packLocField; Layout.fillWidth: true; placeholderText: qsTr("Path to writable local.db") }
+            UiField { id: packCliField; Layout.fillWidth: true; placeholderText: qsTr("Path to CLI script (optional)") }
+            UiField { id: packRepoField; Layout.fillWidth: true; placeholderText: qsTr("Upstream GitHub owner/repo (optional)") }
         }
     }
 
