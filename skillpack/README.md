@@ -64,3 +64,17 @@ Run all tests (zero network, Python 3 stdlib only):
 ```bash
 bash tests/run.sh
 ```
+
+## Audit, observed mirror, and import (`skillpack/audit.py`)
+
+`skillpack/audit.py` scans user, OS stock, plugin, and vendor built-in skill directories read-only, mirrors observed skills into the headless `installed-skills` pack with SQLite WAL overrides and drift diffs, scaffolds custom user packs, imports verified standalone skills (with Luddite Scout pre-flight), and performs reversible cleanup/restore:
+
+```bash
+python3 skillpack/audit.py audit --json
+python3 skillpack/audit.py sync-observed --apply
+python3 skillpack/audit.py diff-observed --json
+python3 skillpack/audit.py pack-init my-pack --name "My Custom Pack"
+python3 skillpack/audit.py import-skill ~/.agents/skills/custom-skill --pack my-pack --apply
+python3 skillpack/audit.py cleanup --pack my-pack --apply
+python3 skillpack/audit.py restore ~/.local/share/opinionated/displaced/<batch>/manifest.json
+```
