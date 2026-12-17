@@ -231,8 +231,14 @@ def _migrate_legacy_local_db(
     src_conn = None
     rows = []
     try:
-        src_conn = sqlite3.connect(f"file:{legacy_db}?mode=ro", uri=True, timeout=2.0)
+        src_conn = sqlite3.connect(
+            f"file:{legacy_db}?mode=ro",
+            uri=True,
+            timeout=2.0,
+            isolation_level=None,
+        )
         src_conn.row_factory = sqlite3.Row
+        src_conn.execute("BEGIN")
         has_table = src_conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_entries'"
         ).fetchone()
@@ -284,6 +290,11 @@ def _migrate_legacy_local_db(
         raise RuntimeError(f"failed reading legacy local.db ({legacy_db}) for migration: {exc}") from exc
     finally:
         if src_conn is not None:
+            if src_conn.in_transaction:
+                try:
+                    src_conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             src_conn.close()
 
     if not rows:
@@ -1891,64 +1902,89 @@ def _find_imported_skill_trees(droot: Path, pack_id: str | None) -> list[dict]:
     return out
 
 
-def _entry_overlap_keys(raw_path: Path | str, *, max_hops: int = 40) -> list[Path]:
-    """Return lexical plus every intermediate symlink-hop parent path with final entry name preserved."""
-    p = _abs_no_deref(raw_path)
-    leaf = p.name
-    lex = Path(os.path.normpath(str(p)))
-    keys: list[Path] = [lex]
-    seen_keys: set[Path] = {lex}
+def _entry_overlap_spec(
+    raw_path: Path | str,
+    *,
+    max_hops: int = 40,
+    virtual_symlinks: dict[Path, str] | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Return (targets, symlink_deps) using left-to-right POSIX parent resolution without premature normpath."""
+    raw_str = str(raw_path)
+    if not os.path.isabs(raw_str):
+        raw_str = os.path.join(os.getcwd(), raw_str)
+    raw_parts = [seg for seg in raw_str.split(os.sep) if seg and seg != "."]
+    if not raw_parts:
+        root_p = Path(os.sep)
+        return [root_p], []
+    leaf = raw_parts[-1]
+    parent_queue = list(raw_parts[:-1])
 
-    cur_parent = Path(os.path.normpath(str(p.parent)))
-    visited_parents: set[Path] = {cur_parent}
+    cur = Path(os.sep)
+    deps: list[Path] = []
+    seen_deps: set[Path] = set()
+    vlinks = virtual_symlinks or {}
     hops = 0
-    while hops < max_hops:
-        parts = cur_parent.parts
-        if not parts:
-            break
-        prefix = Path(parts[0])
-        advanced = False
-        for idx in range(1, len(parts)):
-            prefix = prefix / parts[idx]
-            if prefix.is_symlink():
-                try:
-                    target = os.readlink(prefix)
-                except OSError:
-                    break
-                hop_base = Path(target) if os.path.isabs(target) else (prefix.parent / target)
-                rem = parts[idx + 1:]
-                next_parent = Path(os.path.normpath(str(hop_base.joinpath(*rem) if rem else hop_base)))
-                cand = Path(os.path.normpath(str(next_parent / leaf)))
-                if cand not in seen_keys:
-                    seen_keys.add(cand)
-                    keys.append(cand)
-                if next_parent in visited_parents:
-                    hops = max_hops
-                    break
-                visited_parents.add(next_parent)
-                cur_parent = next_parent
-                hops += 1
-                advanced = True
+
+    while parent_queue:
+        seg = parent_queue.pop(0)
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if cur.parent != cur:
+                cur = cur.parent
+            continue
+        cand = cur / seg
+        vtarget = vlinks.get(cand)
+        is_sym = cand.is_symlink() or vtarget is not None
+        if is_sym:
+            if cand not in seen_deps:
+                seen_deps.add(cand)
+                deps.append(cand)
+            if hops >= max_hops:
+                cur = cand
                 break
-        if not advanced:
-            break
+            if vtarget is not None:
+                target = vtarget
+            else:
+                try:
+                    target = os.readlink(cand)
+                except OSError:
+                    cur = cand
+                    continue
+            hops += 1
+            t_segs = [s for s in target.split(os.sep) if s and s != "."]
+            if os.path.isabs(target):
+                cur = Path(os.sep)
+            parent_queue = t_segs + parent_queue
+            continue
+        cur = cand
 
-    try:
-        canon_parent = p.parent.resolve()
-    except OSError:
-        canon_parent = cur_parent
-    canon_entry = Path(os.path.normpath(str(canon_parent / leaf)))
-    if canon_entry not in seen_keys:
-        seen_keys.add(canon_entry)
-        keys.append(canon_entry)
-    return keys
+    canon_entry = cur / leaf
+    targets: list[Path] = [canon_entry]
+    if ".." not in raw_parts:
+        lex_entry = Path(os.sep).joinpath(*raw_parts)
+        if lex_entry != canon_entry:
+            targets.insert(0, lex_entry)
+    return targets, deps
 
 
-def _find_overlapping_path(keys: list[Path], seen_keys: list[Path]) -> Path | None:
-    for cand in keys:
-        for prev in seen_keys:
-            if cand == prev or cand.is_relative_to(prev) or prev.is_relative_to(cand):
-                return prev
+def _find_entry_conflict(
+    spec: tuple[list[Path], list[Path]],
+    seen_specs: list[tuple[list[Path], list[Path]]],
+) -> Path | None:
+    new_targets, new_deps = spec
+    for prev_targets, prev_deps in seen_specs:
+        for nt in new_targets:
+            for pt in prev_targets:
+                if nt == pt or nt.is_relative_to(pt) or pt.is_relative_to(nt):
+                    return pt
+            for pd in prev_deps:
+                if pd == nt or pd.is_relative_to(nt):
+                    return pd
+        for pt in prev_targets:
+            for nd in new_deps:
+                if nd == pt or nd.is_relative_to(pt):
+                    return pt
     return None
 
 
@@ -1985,7 +2021,7 @@ def plan_cleanup(
 
     displaceable: list[dict] = []
     skipped: list[dict] = []
-    planned_dests: list[Path] = []
+    planned_specs: list[tuple[list[Path], list[Path]]] = []
     saved_fm_bytes = 0
     saved_total_bytes = 0
 
@@ -2031,8 +2067,8 @@ def plan_cleanup(
                 })
                 continue
             abs_entry = _abs_no_deref(loc["entry_path"])
-            entry_keys = _entry_overlap_keys(abs_entry)
-            overlap = _find_overlapping_path(entry_keys, planned_dests)
+            entry_spec = _entry_overlap_spec(abs_entry)
+            overlap = _find_entry_conflict(entry_spec, planned_specs)
             if overlap is not None:
                 skipped.append({
                     "name": item["name"],
@@ -2041,7 +2077,7 @@ def plan_cleanup(
                     "reason": f"entry path overlaps another planned displacement ({overlap})",
                 })
                 continue
-            planned_dests.extend(entry_keys)
+            planned_specs.append(entry_spec)
             displaceable.append({
                 "name": item["name"],
                 "tier": loc["tier"],
@@ -2129,14 +2165,14 @@ def apply_cleanup(
         return {"apply": False, **plan}
 
     planned_records: list[dict] = []
-    seen_dests: list[Path] = []
+    seen_specs: list[tuple[list[Path], list[Path]]] = []
     for idx, item in enumerate(plan["displaceable"]):
         src = _abs_no_deref(item["entry_path"])
-        src_keys = _entry_overlap_keys(src)
-        overlap = _find_overlapping_path(src_keys, seen_dests)
+        src_spec = _entry_overlap_spec(src)
+        overlap = _find_entry_conflict(src_spec, seen_specs)
         if overlap is not None:
             raise ValueError(f"conflicting overlapping entry_path in cleanup plan: {src} vs {overlap}")
-        seen_dests.extend(src_keys)
+        seen_specs.append(src_spec)
         if not (src.exists() or src.is_symlink()):
             continue
         if item["is_symlink"]:
@@ -2251,8 +2287,16 @@ def restore_cleanup(
         raise ValueError(f"invalid manifest records in {mpath}")
 
     # Preflight every record before mutating any destination path, rejecting conflicts/duplicates.
+    virtual_symlinks: dict[Path, str] = {}
+    for rec in records:
+        if isinstance(rec, dict) and rec.get("kind") == "symlink":
+            ep = rec.get("entry_path")
+            st = rec.get("symlink_target")
+            if isinstance(ep, str) and ep and os.path.isabs(ep) and isinstance(st, str) and st:
+                virtual_symlinks.setdefault(Path(os.path.normpath(ep)), st)
+
     validated_entries: list[tuple[dict, Path]] = []
-    seen_dests: list[Path] = []
+    seen_specs: list[tuple[list[Path], list[Path]]] = []
     seen_backups: set[str] = set()
     for rec in records:
         if not isinstance(rec, dict):
@@ -2264,11 +2308,11 @@ def restore_cleanup(
         if not os.path.isabs(raw_dest):
             raise ValueError(f"refusing relative entry_path in manifest: {raw_dest!r}")
         dest = Path(raw_dest)
-        dest_keys = _entry_overlap_keys(raw_dest)
-        overlap = _find_overlapping_path(dest_keys, seen_dests)
+        dest_spec = _entry_overlap_spec(raw_dest, virtual_symlinks=virtual_symlinks)
+        overlap = _find_entry_conflict(dest_spec, seen_specs)
         if overlap is not None:
             raise ValueError(f"conflicting duplicate/overlapping entry_path in manifest: {raw_dest!r} vs {overlap}")
-        seen_dests.extend(dest_keys)
+        seen_specs.append(dest_spec)
 
         kind = rec.get("kind")
         if kind == "symlink":

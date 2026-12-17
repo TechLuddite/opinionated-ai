@@ -1,5 +1,6 @@
 """Unit and CLI tests for skillpack.audit (4-tier audit, observed mirror, drift diff, import, cleanup)."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -9,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -757,6 +757,7 @@ class AuditWorkflowTests(unittest.TestCase):
             self.assertEqual(list(displaced_root.iterdir()), [])
 
             # F10b: chained symlinks (~/real/inner, ~/.agents/skills/outer -> ~/real, ~/alias -> ~/.agents/skills/outer)
+            # AND .. resolution after symlink (~/.agents/skills/dotdot-outer -> ~/real-tree/target, ~/alias-dotdot -> .agents/skills/dotdot-outer/../pool)
             real_outer = root / "real-outer"
             _write_skill(root, "real-outer", desc="Real outer.")
             _write_skill(real_outer, "chained-inner", desc="Chained inner.")
@@ -788,6 +789,72 @@ class AuditWorkflowTests(unittest.TestCase):
             outer_sym.unlink()
             shutil.rmtree(real_outer)
             shutil.rmtree(chain_app["batch_dir"])
+
+            # F10c: chained symlink with .. preserves symlink dep without false-positive overlap on unrelated sibling
+            real_tree = root / "real-tree"
+            real_target = _write_skill(real_tree, "target", desc="Real target.")
+            real_pool = real_tree / "pool"
+            pool_inner = _write_skill(real_pool, "pool-inner", desc="Pool inner.")
+            dotdot_outer = home / ".agents" / "skills" / "dotdot-outer"
+            dotdot_outer.symlink_to(real_target)
+            alias_dotdot = home / "alias-dotdot"
+            alias_dotdot.symlink_to(".agents/skills/dotdot-outer/../pool")
+            unrelated_pool = _write_skill(home / ".agents" / "skills", "pool", desc="Unrelated pool.")
+
+            spec_inner = audit._entry_overlap_spec(alias_dotdot / "pool-inner")
+            spec_outer = audit._entry_overlap_spec(dotdot_outer)
+            spec_unrel = audit._entry_overlap_spec(unrelated_pool)
+            self.assertIsNotNone(audit._find_entry_conflict(spec_outer, [spec_inner]))
+            self.assertIsNone(audit._find_entry_conflict(spec_unrel, [spec_inner]))
+
+            audit.init_user_pack("p-dotdot", home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(dotdot_outer, "p-dotdot", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(pool_inner, "p-dotdot", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(unrelated_pool, "p-dotdot", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+
+            dd_app = audit.apply_cleanup(
+                pack_id="p-dotdot",
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                extra_roots=(alias_dotdot,),
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            self.assertEqual(dd_app["displaced_count"], 2)
+            self.assertTrue(any("overlaps" in s["reason"] for s in dd_app["skipped"]))
+            dd_rest = audit.restore_cleanup(dd_app["manifest_path"])
+            self.assertEqual(dd_rest["restored_count"], 2)
+
+            # Tampering a manifest to combine overlapping chained paths must fail restore_cleanup preflight with ValueError
+            shutil.rmtree(pool_inner)
+            dotdot_outer.unlink()
+            dd_m_path = Path(dd_app["manifest_path"])
+            dd_bad = json.loads(dd_m_path.read_text(encoding="utf-8"))
+            bak_extra = Path(dd_app["batch_dir"]) / "099-fake-outer"
+            bak_extra.mkdir()
+            dd_bad["records"] = [
+                {
+                    "entry_path": str(alias_dotdot / "pool-inner"),
+                    "kind": "directory",
+                    "backup_rel": "099-fake-outer",
+                },
+                {
+                    "entry_path": str(dotdot_outer),
+                    "kind": "symlink",
+                    "symlink_target": str(real_target),
+                    "backup_rel": "",
+                },
+            ]
+            dd_bad_path = dd_m_path.with_name("bad-chained-overlap.json")
+            dd_bad_path.write_text(json.dumps(dd_bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit.restore_cleanup(dd_bad_path)
+
+            alias_dotdot.unlink()
+            shutil.rmtree(unrelated_pool)
+            shutil.rmtree(real_tree)
+            shutil.rmtree(dd_app["batch_dir"])
 
             # F10: relative home_dir normalizes manifest entry_path to abs and restores from a different cwd
             other_cwd = root / "other-cwd"
@@ -1021,22 +1088,24 @@ class AuditWorkflowTests(unittest.TestCase):
                 self.assertEqual(Path(sync["manifest_path"]).read_text(encoding="utf-8"), snap1_manifest)
                 shutil.rmtree(home / ".agents" / "skills" / "drift-added")
 
-                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock (deterministic lock-contention proof)
+                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock (OS flock contention proof, zero sleep)
                 real_build = audit.build_upstream.build
-                real_acquire_lock = audit.engine._acquire_dir_lock
+                real_flock = fcntl.flock
                 a_entered = threading.Event()
-                b_waiting_for_lock = threading.Event()
+                b_contended = threading.Event()
                 allow_a_finish = threading.Event()
                 build_calls = {"count": 0}
-                lock_attempts = {"count": 0}
                 conc_errors: list[BaseException] = []
 
-                def tracked_acquire_lock(dfd, dir_path, lock_name, label="lock"):
-                    if lock_name == ".sync.lock":
-                        lock_attempts["count"] += 1
-                        if lock_attempts["count"] == 2:
-                            b_waiting_for_lock.set()
-                    return real_acquire_lock(dfd, dir_path, lock_name, label=label)
+                def contended_flock(fd, op):
+                    if op == fcntl.LOCK_EX:
+                        try:
+                            real_flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            b_contended.set()
+                            return real_flock(fd, op)
+                        return None
+                    return real_flock(fd, op)
 
                 def gated_build(*args, **kwargs):
                     build_calls["count"] += 1
@@ -1052,17 +1121,16 @@ class AuditWorkflowTests(unittest.TestCase):
                     except BaseException as exc:  # pragma: no cover
                         conc_errors.append(exc)
 
-                with mock.patch("skillpack.audit.engine._acquire_dir_lock", side_effect=tracked_acquire_lock):
+                with mock.patch("skillpack.engine.fcntl.flock", side_effect=contended_flock):
                     with mock.patch("skillpack.audit.build_upstream.build", side_effect=gated_build):
                         t1 = threading.Thread(target=worker_sync)
                         t1.start()
                         self.assertTrue(a_entered.wait(timeout=15))
-                        # While t1 holds .sync.lock, add sync-b-skill and start t2; wait until t2 actually attempts .sync.lock
+                        # While t1 holds .sync.lock, add sync-b-skill and start t2; wait until flock(LOCK_EX|LOCK_NB) raises BlockingIOError
                         _write_skill(home / ".agents" / "skills", "sync-b-skill", desc="Added before t2.")
                         t2 = threading.Thread(target=worker_sync)
                         t2.start()
-                        self.assertTrue(b_waiting_for_lock.wait(timeout=15))
-                        time.sleep(0.05)
+                        self.assertTrue(b_contended.wait(timeout=15))
                         self.assertEqual(build_calls["count"], 1)
                         allow_a_finish.set()
                         t1.join(timeout=30)
@@ -1248,10 +1316,34 @@ class AuditWorkflowTests(unittest.TestCase):
                         registry_path=reg,
                     )
 
+                # F4c: valid legacy DB under symlinked ancestor OR with symlinked -wal sidecar aborts registration
+                valid_anc_dir = custom_data / "valid-anc" / "sub"
+                valid_anc_dir.mkdir(parents=True, exist_ok=True)
+                valid_sub_db = valid_anc_dir / "local.db"
+                with sqlite3.connect(valid_sub_db) as vc:
+                    vc.execute(
+                        "CREATE TABLE local_entries (id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, created_at TEXT, updated_at TEXT, active INTEGER)"
+                    )
+                    vc.execute(
+                        "INSERT INTO local_entries VALUES ('valid-anc-1', 'override', 'T', 'B', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)"
+                    )
                 sym_anc = custom_data / "sym-anc"
-                sym_anc.symlink_to(custom_data / "bad-row")
+                sym_anc.symlink_to(custom_data / "valid-anc")
                 with sqlite3.connect(reg) as rc:
-                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(sym_anc / "local.db"), "xdg-custom-root"))
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(sym_anc / "sub" / "local.db"), "xdg-custom-root"))
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "xdg-custom-root",
+                        skip_scout=True,
+                        apply=True,
+                        data_root=custom_data,
+                        registry_path=reg,
+                    )
+
+                (valid_anc_dir / "local.db-wal").symlink_to("/etc/passwd")
+                with sqlite3.connect(reg) as rc:
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(valid_sub_db), "xdg-custom-root"))
                 with self.assertRaises(RuntimeError):
                     audit.import_skill_to_pack(
                         ctx["user_skill"],
