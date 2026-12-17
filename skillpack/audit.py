@@ -210,13 +210,19 @@ def _migrate_legacy_local_db(
     reg_db: Path,
     pack_cfg: dict,
 ) -> None:
-    """Migrate missing local_entries (including legacy pre-source_slug schemas) into canonical local.db."""
-    if legacy_db.is_symlink() or legacy_db.parent.is_symlink():
-        raise RuntimeError(f"refusing symlinked legacy local.db path: {legacy_db}")
-    if not legacy_db.exists():
-        return
-    if not legacy_db.is_file():
-        raise RuntimeError(f"legacy local.db is not a regular file: {legacy_db}")
+    """Validate and migrate legacy local_entries into canonical local.db without orphaning rows."""
+    try:
+        st = engine._check_safe_regular_file(legacy_db, label="legacy local.db", allow_missing=True)
+        if st is None:
+            return
+        for suf in ("-wal", "-shm", "-journal"):
+            engine._check_safe_regular_file(
+                legacy_db.with_name(f"{legacy_db.name}{suf}"),
+                label=f"legacy local.db{suf}",
+                allow_missing=True,
+            )
+    except OSError as exc:
+        raise RuntimeError(f"unsafe legacy local.db ({legacy_db}): {exc}") from exc
 
     target_db = target_local_dir / "local.db"
     if target_db.exists() and legacy_db.resolve() == target_db.resolve():
@@ -231,26 +237,47 @@ def _migrate_legacy_local_db(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_entries'"
         ).fetchone()
         if not has_table:
-            return
+            raise RuntimeError(f"unsupported legacy local.db ({legacy_db}): missing local_entries table")
+        qc = [tuple(r) for r in src_conn.execute("PRAGMA quick_check(local_entries)").fetchall()]
+        if qc != [("ok",)]:
+            raise RuntimeError(f"corrupt legacy local.db ({legacy_db}): {qc}")
         cols = {r[1] for r in src_conn.execute("PRAGMA table_info(local_entries)").fetchall()}
-        if not {"id", "kind", "title", "body"} <= cols:
+        if not {"id", "kind", "title", "body", "created_at", "updated_at", "active"} <= cols:
             raise RuntimeError(f"unsupported legacy local_entries schema in {legacy_db}: missing required columns")
+
+        conds = [
+            "typeof(id) != 'text' OR trim(id) = ''",
+            "typeof(kind) != 'text' OR kind NOT IN ('override', 'device', 'env', 'logbook')",
+            "typeof(title) != 'text' OR typeof(body) != 'text'",
+            "typeof(created_at) != 'text' OR trim(created_at) = '' OR typeof(updated_at) != 'text' OR trim(updated_at) = ''",
+            "typeof(active) != 'integer' OR active NOT IN (0, 1)",
+        ]
+        if "summary" in cols:
+            conds.append("(summary IS NOT NULL AND typeof(summary) != 'text')")
+        if "tags" in cols:
+            conds.append("(tags IS NOT NULL AND typeof(tags) != 'text')")
+        if "supersedes" in cols:
+            conds.append("(supersedes IS NOT NULL AND typeof(supersedes) != 'text')")
+        if "source_slug" in cols:
+            conds.append("typeof(source_slug) != 'text'")
+        if "relation" in cols:
+            conds.append("(typeof(relation) != 'text' OR relation NOT IN ('', 'override', 'clone', 'note'))")
+
+        bad_row = src_conn.execute(
+            f"SELECT 1 FROM local_entries WHERE {' OR '.join(conds)} LIMIT 1"
+        ).fetchone()
+        if bad_row is not None:
+            raise RuntimeError(f"corrupt or unsupported row in legacy local.db ({legacy_db})")
+
         summary_expr = "COALESCE(summary, '')" if "summary" in cols else "''"
         tags_expr = "COALESCE(tags, '[]')" if "tags" in cols else "'[]'"
         sup_expr = "COALESCE(supersedes, '')" if "supersedes" in cols else "''"
         ss_expr = "COALESCE(source_slug, '')" if "source_slug" in cols else "''"
-        rel_expr = (
-            "CASE WHEN relation IN ('', 'override', 'clone', 'note') THEN relation ELSE '' END"
-            if "relation" in cols
-            else "''"
-        )
-        created_expr = "COALESCE(created_at, '')" if "created_at" in cols else "''"
-        updated_expr = "COALESCE(updated_at, '')" if "updated_at" in cols else "''"
-        active_expr = "COALESCE(active, 1)" if "active" in cols else "1"
+        rel_expr = "relation" if "relation" in cols else "''"
         rows = src_conn.execute(
             f"SELECT id, kind, title, {summary_expr} AS summary, body, {tags_expr} AS tags, "
             f"{sup_expr} AS supersedes, {ss_expr} AS source_slug, {rel_expr} AS relation, "
-            f"{created_expr} AS created_at, {updated_expr} AS updated_at, {active_expr} AS active "
+            "created_at, updated_at, active "
             "FROM local_entries ORDER BY rowid"
         ).fetchall()
     except sqlite3.Error as exc:
@@ -262,15 +289,14 @@ def _migrate_legacy_local_db(
     if not rows:
         return
 
-    now_iso = _now_utc_iso()
     with _scoped_engine_env(up_db, target_local_dir, reg_db):
         with engine._local_lock(target_local_dir):
             with engine._local_db_tx_locked(target_local_dir, meta=pack_cfg) as (conn, _):
                 for row in rows:
-                    created_at = row["created_at"] or now_iso
-                    updated_at = row["updated_at"] or created_at
+                    if conn.execute("SELECT 1 FROM local_entries WHERE id = ?", (row["id"],)).fetchone() is not None:
+                        continue
                     cur = conn.execute(
-                        "INSERT OR IGNORE INTO local_entries "
+                        "INSERT INTO local_entries "
                         "(id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
@@ -283,24 +309,23 @@ def _migrate_legacy_local_db(
                             row["supersedes"],
                             row["source_slug"],
                             row["relation"],
-                            created_at,
-                            updated_at,
+                            row["created_at"],
+                            row["updated_at"],
                             int(row["active"]),
                         ),
                     )
-                    if cur.rowcount == 1:
-                        engine._sync_fts_row_by_rowid(
-                            conn,
-                            None,
-                            cur.lastrowid,
-                            row["id"],
-                            row["title"],
-                            row["summary"],
-                            row["supersedes"],
-                            row["tags"],
-                            row["body"],
-                            int(row["active"]),
-                        )
+                    engine._sync_fts_row_by_rowid(
+                        conn,
+                        None,
+                        cur.lastrowid,
+                        row["id"],
+                        row["title"],
+                        row["summary"],
+                        row["supersedes"],
+                        row["tags"],
+                        row["body"],
+                        int(row["active"]),
+                    )
 
 
 def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -1866,16 +1891,57 @@ def _find_imported_skill_trees(droot: Path, pack_id: str | None) -> list[dict]:
     return out
 
 
-def _entry_overlap_keys(raw_path: Path | str) -> list[Path]:
-    """Return both lexical and canonical-parent-plus-leaf keys for overlap detection."""
+def _entry_overlap_keys(raw_path: Path | str, *, max_hops: int = 40) -> list[Path]:
+    """Return lexical plus every intermediate symlink-hop parent path with final entry name preserved."""
     p = _abs_no_deref(raw_path)
+    leaf = p.name
     lex = Path(os.path.normpath(str(p)))
+    keys: list[Path] = [lex]
+    seen_keys: set[Path] = {lex}
+
+    cur_parent = Path(os.path.normpath(str(p.parent)))
+    visited_parents: set[Path] = {cur_parent}
+    hops = 0
+    while hops < max_hops:
+        parts = cur_parent.parts
+        if not parts:
+            break
+        prefix = Path(parts[0])
+        advanced = False
+        for idx in range(1, len(parts)):
+            prefix = prefix / parts[idx]
+            if prefix.is_symlink():
+                try:
+                    target = os.readlink(prefix)
+                except OSError:
+                    break
+                hop_base = Path(target) if os.path.isabs(target) else (prefix.parent / target)
+                rem = parts[idx + 1:]
+                next_parent = Path(os.path.normpath(str(hop_base.joinpath(*rem) if rem else hop_base)))
+                cand = Path(os.path.normpath(str(next_parent / leaf)))
+                if cand not in seen_keys:
+                    seen_keys.add(cand)
+                    keys.append(cand)
+                if next_parent in visited_parents:
+                    hops = max_hops
+                    break
+                visited_parents.add(next_parent)
+                cur_parent = next_parent
+                hops += 1
+                advanced = True
+                break
+        if not advanced:
+            break
+
     try:
         canon_parent = p.parent.resolve()
     except OSError:
-        canon_parent = Path(os.path.normpath(str(p.parent)))
-    canon_entry = Path(os.path.normpath(str(canon_parent / p.name)))
-    return [lex] if canon_entry == lex else [lex, canon_entry]
+        canon_parent = cur_parent
+    canon_entry = Path(os.path.normpath(str(canon_parent / leaf)))
+    if canon_entry not in seen_keys:
+        seen_keys.add(canon_entry)
+        keys.append(canon_entry)
+    return keys
 
 
 def _find_overlapping_path(keys: list[Path], seen_keys: list[Path]) -> Path | None:
@@ -2433,7 +2499,7 @@ def main(argv: list[str] | None = None) -> int:
             out = restore_cleanup(args.manifest, force=args.force)
             print(json.dumps(out, indent=2) if args.json else f"Restored {out['restored_count']} entries from {out['manifest_path']}")
             return 0
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 1

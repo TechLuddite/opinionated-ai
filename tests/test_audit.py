@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -755,6 +756,39 @@ class AuditWorkflowTests(unittest.TestCase):
             shutil.rmtree(ov_sym_app["batch_dir"])
             self.assertEqual(list(displaced_root.iterdir()), [])
 
+            # F10b: chained symlinks (~/real/inner, ~/.agents/skills/outer -> ~/real, ~/alias -> ~/.agents/skills/outer)
+            real_outer = root / "real-outer"
+            _write_skill(root, "real-outer", desc="Real outer.")
+            _write_skill(real_outer, "chained-inner", desc="Chained inner.")
+            outer_sym = home / ".agents" / "skills" / "chained-outer"
+            outer_sym.symlink_to(real_outer)
+            alias_chain = home / "alias-chain"
+            alias_chain.symlink_to(outer_sym)
+            audit.init_user_pack("p-chain", home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(outer_sym, "p-chain", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(real_outer / "chained-inner", "p-chain", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+
+            chain_app = audit.apply_cleanup(
+                pack_id="p-chain",
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                extra_roots=(alias_chain,),
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            self.assertEqual(chain_app["displaced_count"], 1)
+            self.assertTrue(any("overlaps" in s["reason"] for s in chain_app["skipped"]))
+            chain_res = audit.restore_cleanup(chain_app["manifest_path"])
+            self.assertEqual(chain_res["restored_count"], 1)
+            self.assertTrue(outer_sym.is_symlink())
+            self.assertTrue((real_outer / "chained-inner" / "SKILL.md").is_file())
+            self.assertTrue(alias_chain.is_symlink())
+            alias_chain.unlink()
+            outer_sym.unlink()
+            shutil.rmtree(real_outer)
+            shutil.rmtree(chain_app["batch_dir"])
+
             # F10: relative home_dir normalizes manifest entry_path to abs and restores from a different cwd
             other_cwd = root / "other-cwd"
             other_cwd.mkdir()
@@ -987,12 +1021,22 @@ class AuditWorkflowTests(unittest.TestCase):
                 self.assertEqual(Path(sync["manifest_path"]).read_text(encoding="utf-8"), snap1_manifest)
                 shutil.rmtree(home / ".agents" / "skills" / "drift-added")
 
-                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock (controlled interleaving + distinct snapshots)
+                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock (deterministic lock-contention proof)
                 real_build = audit.build_upstream.build
+                real_acquire_lock = audit.engine._acquire_dir_lock
                 a_entered = threading.Event()
+                b_waiting_for_lock = threading.Event()
                 allow_a_finish = threading.Event()
                 build_calls = {"count": 0}
+                lock_attempts = {"count": 0}
                 conc_errors: list[BaseException] = []
+
+                def tracked_acquire_lock(dfd, dir_path, lock_name, label="lock"):
+                    if lock_name == ".sync.lock":
+                        lock_attempts["count"] += 1
+                        if lock_attempts["count"] == 2:
+                            b_waiting_for_lock.set()
+                    return real_acquire_lock(dfd, dir_path, lock_name, label=label)
 
                 def gated_build(*args, **kwargs):
                     build_calls["count"] += 1
@@ -1008,19 +1052,21 @@ class AuditWorkflowTests(unittest.TestCase):
                     except BaseException as exc:  # pragma: no cover
                         conc_errors.append(exc)
 
-                with mock.patch("skillpack.audit.build_upstream.build", side_effect=gated_build):
-                    t1 = threading.Thread(target=worker_sync)
-                    t1.start()
-                    self.assertTrue(a_entered.wait(timeout=15))
-                    # While t1 holds .sync.lock, add sync-b-skill and start t2; t2 must block before build_upstream.build
-                    _write_skill(home / ".agents" / "skills", "sync-b-skill", desc="Added before t2.")
-                    t2 = threading.Thread(target=worker_sync)
-                    t2.start()
-                    a_entered.wait(timeout=0.08)
-                    self.assertEqual(build_calls["count"], 1)
-                    allow_a_finish.set()
-                    t1.join(timeout=30)
-                    t2.join(timeout=30)
+                with mock.patch("skillpack.audit.engine._acquire_dir_lock", side_effect=tracked_acquire_lock):
+                    with mock.patch("skillpack.audit.build_upstream.build", side_effect=gated_build):
+                        t1 = threading.Thread(target=worker_sync)
+                        t1.start()
+                        self.assertTrue(a_entered.wait(timeout=15))
+                        # While t1 holds .sync.lock, add sync-b-skill and start t2; wait until t2 actually attempts .sync.lock
+                        _write_skill(home / ".agents" / "skills", "sync-b-skill", desc="Added before t2.")
+                        t2 = threading.Thread(target=worker_sync)
+                        t2.start()
+                        self.assertTrue(b_waiting_for_lock.wait(timeout=15))
+                        time.sleep(0.05)
+                        self.assertEqual(build_calls["count"], 1)
+                        allow_a_finish.set()
+                        t1.join(timeout=30)
+                        t2.join(timeout=30)
 
                 self.assertFalse(t1.is_alive())
                 self.assertFalse(t2.is_alive())
@@ -1163,13 +1209,14 @@ class AuditWorkflowTests(unittest.TestCase):
                     ids = sorted(r[0] for r in lc.execute("SELECT id FROM local_entries WHERE active = 1").fetchall())
                 self.assertEqual(ids, ["cli-ov-2", "legacy-old-1"])
 
-                # Unreadable/corrupt registered legacy local.db must abort registration rather than silently orphaning overrides
-                corrupt_dir = custom_data / "corrupt-legacy"
-                corrupt_dir.mkdir(parents=True, exist_ok=True)
-                corrupt_db = corrupt_dir / "local.db"
-                corrupt_db.write_bytes(b"not a valid sqlite file")
+                # F4a/b/c: missing local_entries table, invalid active=2 row, symlinked ancestor, and corrupt file abort registration;
+                # F16: CLI exits cleanly with code 1 and concise error without traceback
+                missing_tbl_db = custom_data / "missing-tbl" / "local.db"
+                missing_tbl_db.parent.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(missing_tbl_db) as mc:
+                    mc.execute("CREATE TABLE previous_entries(id TEXT)")
                 with sqlite3.connect(reg) as rc:
-                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(corrupt_db), "xdg-custom-root"))
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(missing_tbl_db), "xdg-custom-root"))
                 with self.assertRaises(RuntimeError):
                     audit.import_skill_to_pack(
                         ctx["user_skill"],
@@ -1179,6 +1226,72 @@ class AuditWorkflowTests(unittest.TestCase):
                         data_root=custom_data,
                         registry_path=reg,
                     )
+
+                bad_row_db = custom_data / "bad-row" / "local.db"
+                bad_row_db.parent.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(bad_row_db) as bc:
+                    bc.execute(
+                        "CREATE TABLE local_entries (id TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, created_at TEXT, updated_at TEXT, active INTEGER)"
+                    )
+                    bc.execute(
+                        "INSERT INTO local_entries VALUES ('bad-1', 'override', 'T', 'B', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 2)"
+                    )
+                with sqlite3.connect(reg) as rc:
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(bad_row_db), "xdg-custom-root"))
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "xdg-custom-root",
+                        skip_scout=True,
+                        apply=True,
+                        data_root=custom_data,
+                        registry_path=reg,
+                    )
+
+                sym_anc = custom_data / "sym-anc"
+                sym_anc.symlink_to(custom_data / "bad-row")
+                with sqlite3.connect(reg) as rc:
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(sym_anc / "local.db"), "xdg-custom-root"))
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "xdg-custom-root",
+                        skip_scout=True,
+                        apply=True,
+                        data_root=custom_data,
+                        registry_path=reg,
+                    )
+
+                corrupt_dir = custom_data / "corrupt-legacy"
+                corrupt_dir.mkdir(parents=True, exist_ok=True)
+                corrupt_db = corrupt_dir / "local.db"
+                corrupt_db.write_bytes(b"not a valid sqlite file")
+                with sqlite3.connect(reg) as rc:
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(corrupt_db), "xdg-custom-root"))
+                cli_err = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "skillpack" / "audit.py"),
+                        "import-skill",
+                        "--pack",
+                        "xdg-custom-root",
+                        "--skip-scout",
+                        "--apply",
+                        "--home",
+                        str(home),
+                        "--data-root",
+                        str(custom_data),
+                        "--registry",
+                        str(reg),
+                        str(ctx["user_skill"]),
+                    ],
+                    env={**os.environ, **env_patch},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(cli_err.returncode, 1)
+                self.assertIn("error:", cli_err.stderr)
+                self.assertNotIn("Traceback", cli_err.stderr)
                 with sqlite3.connect(reg) as rc:
                     still_reg = rc.execute("SELECT local_db FROM packs WHERE id = 'xdg-custom-root'").fetchone()[0]
                 self.assertEqual(Path(still_reg), corrupt_db)
