@@ -212,6 +212,7 @@ public:
             "OPINIONATED_UPSTREAM_DB", "OPINIONATED_LOCAL_DIR",
             "TDOS_UPSTREAM_DB", "TDOS_LOCAL_DIR",
             "OPINIONATED_DISABLE_AUTODISCOVER",
+            "OPINIONATED_AUDIT_SCRIPT",
         };
         for (const char *k : keys)
             m_saved.append({k, qgetenv(k)});
@@ -231,6 +232,7 @@ public:
         qunsetenv("OPINIONATED_LOCAL_DIR");
         qunsetenv("TDOS_UPSTREAM_DB");
         qunsetenv("TDOS_LOCAL_DIR");
+        qunsetenv("OPINIONATED_AUDIT_SCRIPT");
         if (disableAutodiscover)
             qputenv("OPINIONATED_DISABLE_AUTODISCOVER", "1");
         else
@@ -11613,6 +11615,374 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
             QVERIFY(b.addPack("p47u", "Pack 47 URL", "", testUp, env.path() + QStringLiteral("/r47_bl_%1/local.db").arg(i), "", "", ""));
             QVERIFY2(!b.upstreamHealthy(), qPrintable(badUrls.at(i)));
         }
+    }
+
+    void auditObservedMirrorAndDriftWorkflow() {
+        IsolatedEnvGuard env;
+        const QString auditScript = QFileInfo(QFINDTESTDATA("../../skillpack/audit.py")).canonicalFilePath();
+        QVERIFY(QFileInfo::exists(auditScript));
+        qputenv("OPINIONATED_AUDIT_SCRIPT", auditScript.toUtf8());
+
+        const QString userSkillDir = env.home() + "/.claude/skills/user-guide";
+        const QString vendorSkillDir = env.home() + "/.gemini/antigravity-cli/builtin/skills/agy-helper";
+        QVERIFY(QDir().mkpath(userSkillDir));
+        QVERIFY(QDir().mkpath(vendorSkillDir));
+        QVERIFY(write(userSkillDir + "/SKILL.md",
+                      "---\nname: user-guide\ndescription: User standalone guide\n---\n\n# User Guide\n\nBody.\n"));
+        QVERIFY(write(vendorSkillDir + "/SKILL.md",
+                      "---\nname: agy-helper\ndescription: Vendor helper skill\n---\n\n# Vendor Helper\n\nOriginal line.\n"));
+
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        Backend backend(regPath, nullptr, false);
+
+        backend.runSkillAudit();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.auditReport().value("summary").toMap().value("unique_skills").toInt(), 2);
+
+        backend.runSyncObserved();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy() && backend.observedPackRegistered(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy() && !backend.observedDiff().isEmpty(), 15000);
+        QCOMPARE(backend.observedDiff().value("modified").toList().size(), 0);
+
+        const QString canonVendorKey = QStringLiteral("vendor-builtin:") + QFileInfo(vendorSkillDir).canonicalFilePath();
+        QVERIFY(backend.openObservedSkill(canonVendorKey));
+        QCOMPARE(backend.activePackId(), QString("installed-skills"));
+        QCOMPARE(backend.packStatus().value("health").toString(), QString("healthy"));
+        QVERIFY(backend.upstreamHealthy());
+        QVERIFY(backend.selectedUpstreamId().startsWith("skill:agy--agy-helper"));
+
+        const QVariantMap ovDraft = backend.draftFromUpstream(backend.selectedUpstreamId(), "override");
+        QVERIFY(!ovDraft.isEmpty());
+        const QString ovId = backend.saveLocalEntry(
+            ovDraft.value("id").toString(), ovDraft.value("kind").toString(), ovDraft.value("title").toString(),
+            ovDraft.value("summary").toString(), ovDraft.value("body").toString() + "Keep local flag.",
+            ovDraft.value("tags").toString(), ovDraft.value("supersedes").toString(),
+            ovDraft.value("sourceSlug").toString(), ovDraft.value("relation").toString());
+        QVERIFY(!ovId.isEmpty());
+
+        QVERIFY(write(vendorSkillDir + "/SKILL.md",
+                      "---\nname: agy-helper\ndescription: Vendor helper skill\n---\n\n# Vendor Helper\n\nUpdated line.\n"));
+
+        backend.runDiffObserved();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.observedDiff().value("override_review_needed_count").toInt(), 1);
+        const QVariantList modified = backend.observedDiff().value("modified").toList();
+        QCOMPARE(modified.size(), 1);
+        const QVariantMap modEntry = modified.first().toMap();
+        QVERIFY(modEntry.value("override_review_needed").toBool());
+        QCOMPARE(modEntry.value("active_override_ids").toStringList(), QStringList{ovId});
+
+        const QString rawDiff = modEntry.value("file_diffs").toList().first().toMap().value("unified_diff").toString();
+        const QString diffHtml = backend.renderDiff(rawDiff, QVariantMap{{"light", false}});
+        QVERIFY(diffHtml.contains("-Original line."));
+        QVERIFY(diffHtml.contains("+Updated line."));
+        QVERIFY(backend.openObservedOverride(ovId));
+        QCOMPARE(backend.selectedLocalId(), ovId);
+    }
+
+    void auditInitPackImportCleanupAndRestoreWorkflow() {
+        IsolatedEnvGuard env;
+        const QString auditScript = QFileInfo(QFINDTESTDATA("../../skillpack/audit.py")).canonicalFilePath();
+        QVERIFY(QFileInfo::exists(auditScript));
+        qputenv("OPINIONATED_AUDIT_SCRIPT", auditScript.toUtf8());
+
+        const QString skillDir = env.home() + "/.claude/skills/deploy-check";
+        QVERIFY(QDir().mkpath(skillDir));
+        QVERIFY(write(skillDir + "/SKILL.md",
+                      "---\nname: deploy-check\ndescription: Deploy verification helper\n---\n\n# Deploy Check\n\nRun preflight.\n"));
+
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        Backend backend(regPath, nullptr, false);
+
+        backend.runInitUserPack("my-tools", "My Tools", "Custom test pack");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.activePackId(), QString("my-tools"));
+        QCOMPARE(backend.userEditablePacks().size(), 1);
+        QCOMPARE(backend.userEditablePacks().first().toMap().value("id").toString(), QString("my-tools"));
+
+        // F12: Externally rooted packs outside defaultDataRoot/packs/<id> are excluded from userEditablePacks().
+        const QString extPackRoot = env.path() + "/external-packs/ext-only/rendered";
+        QString extUp;
+        QString extCli;
+        createPackRootWithCli(extPackRoot, "ext-only", "External Only", "ext-only", "ext-only-cli",
+                              "#!/bin/sh\nexit 0\n", &extUp, &extCli);
+        const QString extLoc = env.path() + "/external-packs/ext-only/local.db";
+        QVERIFY(QDir().mkpath(env.path() + "/external-packs/ext-only/source"));
+        QVERIFY(write(env.path() + "/external-packs/ext-only/source/pack.json", "{}\n"));
+        QVERIFY(backend.addPack("ext-only", "External Only", "Ext", extUp, extLoc, extCli, "", "", "", extPackRoot));
+        // Empty stored pack_root with valid rendered manifest + upstream recovery is STILL excluded from userEditablePacks() and cleanup.
+        const QString ghostSkillSrc = env.xdgData() + "/opinionated/packs/ghost-only/source/skills/deploy-check";
+        QVERIFY(QDir().mkpath(ghostSkillSrc));
+        QVERIFY(write(ghostSkillSrc + "/SKILL.md",
+                      "---\nname: deploy-check\ndescription: Deploy verification helper\n---\n\n# Deploy Check\n\nRun preflight.\n"));
+        QVERIFY(write(env.xdgData() + "/opinionated/packs/ghost-only/source/pack.json", "{}\n"));
+        const QString ghostPackRoot = env.xdgData() + "/opinionated/packs/ghost-only/rendered";
+        QString ghostUp;
+        QString ghostCli;
+        createPackRootWithCli(ghostPackRoot, "ghost-only", "Ghost", "ghost-only", "ghost-only-cli",
+                              "#!/bin/sh\nexit 0\n", &ghostUp, &ghostCli);
+        QVERIFY(backend.addPack("ghost-only", "Ghost", "Ghost", ghostUp, env.path() + "/ghost_loc/local.db", "", "", ""));
+        {
+            QSqlDatabase regEdit = QSqlDatabase::addDatabase("QSQLITE", "ghost_clear_conn");
+            regEdit.setDatabaseName(regPath);
+            QVERIFY(regEdit.open());
+            {
+                QSqlQuery q(regEdit);
+                QVERIFY(q.exec("UPDATE packs SET pack_root = '' WHERE id = 'ghost-only'"));
+            }
+            regEdit.close();
+        }
+        QSqlDatabase::removeDatabase("ghost_clear_conn");
+        backend.loadPacksFromRegistry();
+        QString recoveredGhostRoot;
+        for (const QVariant &pv : backend.packs()) {
+            const QVariantMap pm = pv.toMap();
+            if (pm.value("id").toString() == QString("ghost-only"))
+                recoveredGhostRoot = pm.value("packRoot").toString();
+        }
+        QCOMPARE(QFileInfo(recoveredGhostRoot).canonicalFilePath(),
+                 QFileInfo(ghostPackRoot).canonicalFilePath());
+        // F13: Unregistered orphan pack under defaultDataRoot/packs is excluded from userEditablePacks() and cleanup "*".
+        const QString orphanPackSkill = env.xdgData() + "/opinionated/packs/orphan-pack/source/skills/deploy-check";
+        QVERIFY(QDir().mkpath(orphanPackSkill));
+        QVERIFY(write(orphanPackSkill + "/SKILL.md",
+                      "---\nname: deploy-check\ndescription: Deploy verification helper\n---\n\n# Deploy Check\n\nRun preflight.\n"));
+        for (const QVariant &v : backend.userEditablePacks()) {
+            const QString vid = v.toMap().value("id").toString();
+            QVERIFY(vid != QString("ext-only") && vid != QString("ghost-only") && vid != QString("orphan-pack"));
+        }
+        QVERIFY(backend.selectPack("my-tools"));
+
+        // F11: Duplicate pack ID already registered is rejected before spawning subprocess.
+        backend.runInitUserPack("my-tools", "Dup", "Dup");
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("already registered"));
+
+        backend.runImportSkill(skillDir, "my-tools", "", false, false, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.importPreview().value("target_slug").toString(), QString("deploy-check"));
+        QCOMPARE(backend.importPreview().value("scout").toMap().value("status").toString(), QString("skipped"));
+        QCOMPARE(backend.importPreview().value("source_sha256").toString().size(), 64);
+
+        // F3: Changing import parameters (including skipScout) without re-previewing refuses apply cleanly.
+        backend.runImportSkill(skillDir, "my-tools", "different-slug", false, true, false, true);
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Import preview"));
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, false);
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Import preview"));
+
+        // F14: Modifying source skill files after preview causes apply to reject on expected_source_sha256 mismatch.
+        QVERIFY(write(skillDir + "/notes.sh", "#!/bin/sh\necho tampered\n"));
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY(backend.auditError().contains("changed since preview"));
+        QVERIFY(QFile::remove(skillDir + "/notes.sh"));
+        // Orphan/ghost packs do not trigger displacement under packId="" ("*") before real import.
+        backend.runPlanCleanup("", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(backend.cleanupPlan().value("displaceable").toList().isEmpty());
+        QVERIFY(QDir(env.xdgData() + "/opinionated/packs/orphan-pack").removeRecursively());
+        QVERIFY(QDir(env.xdgData() + "/opinionated/packs/ghost-only").removeRecursively());
+
+        backend.runImportSkill(skillDir, "my-tools", "", false, false, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(backend.importPreview().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY(backend.openUpstreamBySlug("skill:deploy-check"));
+
+        // F1: Apply without matching preview scope refuses cleanly.
+        backend.runApplyCleanup("my-tools", false);
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Cleanup preview"));
+
+        backend.runPlanCleanup("my-tools", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.cleanupPlan().value("displaceable").toList().size(), 1);
+        QVERIFY(backend.cleanupPlan().value("saved_frontmatter_tokens").toInt() > 0);
+
+        // F1: Adding another matching skill after preview rejects apply without moving either skill.
+        const QString extraSkillDir = env.home() + "/.codex/skills/deploy-check";
+        QVERIFY(QDir().mkpath(extraSkillDir));
+        QVERIFY(write(extraSkillDir + "/SKILL.md",
+                      "---\nname: deploy-check\ndescription: Deploy verification helper\n---\n\n# Deploy Check\n\nRun preflight.\n"));
+        backend.runApplyCleanup("my-tools", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY(backend.auditError().contains("changed since preview"));
+        QVERIFY(QFileInfo::exists(skillDir + "/SKILL.md"));
+        QVERIFY(QFileInfo::exists(extraSkillDir + "/SKILL.md"));
+        QVERIFY(QDir(extraSkillDir).removeRecursively());
+
+        backend.runPlanCleanup("my-tools", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.cleanupPlan().value("displaceable").toList().size(), 1);
+
+        backend.runApplyCleanup("my-tools", false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        const QString manifestPath = backend.lastCleanupManifest();
+        QVERIFY(!manifestPath.isEmpty());
+        QVERIFY(QFileInfo::exists(manifestPath));
+        QVERIFY(!QFileInfo::exists(skillDir));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+
+        // F4: Re-applying an already-applied cleanup plan refuses cleanly until re-previewed.
+        backend.runApplyCleanup("my-tools", false);
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Cleanup preview"));
+
+        backend.runRestoreCleanup(manifestPath, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(backend.lastCleanupManifest().isEmpty());
+        QVERIFY(QFileInfo::exists(skillDir + "/SKILL.md"));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+
+        // F17: Explicit packRoot packs still pass packRegistrationsEqual on UI confirmation-snapshot removal.
+        const QVariantMap extSnap = backend.packSnapshotForConfirm("ext-only");
+        QVERIFY(extSnap.value("packRootExplicit").toBool());
+        QVERIFY(backend.removePack("ext-only", extSnap));
+
+        // F18: Removing or repointing target pack in registry.db rejects import apply cleanly (both UI and CLI).
+        backend.runImportSkill(skillDir, "my-tools", "", false, false, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(!backend.importPreview().isEmpty());
+        {
+            QSqlDatabase regEdit = QSqlDatabase::addDatabase("QSQLITE", "f18_repoint_conn");
+            regEdit.setDatabaseName(regPath);
+            QVERIFY(regEdit.open());
+            {
+                QSqlQuery q(regEdit);
+                QVERIFY(q.exec("UPDATE packs SET pack_root = '/nonexistent/other' WHERE id = 'my-tools'"));
+            }
+            regEdit.close();
+        }
+        QSqlDatabase::removeDatabase("f18_repoint_conn");
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY(backend.auditError().contains("missing, unregistered, or does not match registered pack_root"));
+        {
+            QSqlDatabase regEdit = QSqlDatabase::addDatabase("QSQLITE", "f18_delete_conn");
+            regEdit.setDatabaseName(regPath);
+            QVERIFY(regEdit.open());
+            {
+                QSqlQuery q(regEdit);
+                QVERIFY(q.exec("DELETE FROM packs WHERE id = 'my-tools'"));
+            }
+            regEdit.close();
+        }
+        QSqlDatabase::removeDatabase("f18_delete_conn");
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY(backend.auditError().contains("missing, unregistered, or does not match registered pack_root"));
+        backend.loadPacksFromRegistry();
+        backend.runImportSkill(skillDir, "my-tools", "", false, true, false, true);
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("not editable"));
+        bool foundMyToolsAfterDelete = false;
+        for (const QVariant &pv : backend.packs()) {
+            if (pv.toMap().value("id").toString() == QString("my-tools"))
+                foundMyToolsAfterDelete = true;
+        }
+        QVERIFY(!foundMyToolsAfterDelete);
+    }
+
+    void auditSecurityGuardsAndQmlTab() {
+        IsolatedEnvGuard env;
+        const QString realScript = QFileInfo(QFINDTESTDATA("../../skillpack/audit.py")).canonicalFilePath();
+        const QString symlinkScript = env.home() + "/audit.py";
+        QVERIFY(QFile::link(realScript, symlinkScript));
+        qputenv("OPINIONATED_AUDIT_SCRIPT", symlinkScript.toUtf8());
+
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        Backend guardBackend(regPath, nullptr, false);
+        guardBackend.runSkillAudit();
+        QVERIFY(!guardBackend.auditBusy());
+        QVERIFY(guardBackend.auditError().contains("symlink", Qt::CaseInsensitive));
+        QVERIFY(guardBackend.auditError().contains("~/audit.py"));
+        QVERIFY(!guardBackend.auditError().contains(env.home()));
+
+        guardBackend.runInitUserPack("../bad", "", "");
+        QVERIFY(!guardBackend.auditBusy());
+        QVERIFY(guardBackend.auditError().contains("Invalid pack ID"));
+
+        guardBackend.runInitUserPack("installed-skills", "", "");
+        QVERIFY(!guardBackend.auditBusy());
+        QVERIFY(guardBackend.auditError().contains("Invalid pack ID"));
+
+        // F8: Display-only path and boundary-aware text helpers shorten home directory prefix cleanly and redact errors.
+        QCOMPARE(guardBackend.formatDisplayPath(env.home() + "/.claude/skills/foo"),
+                 QString("~/.claude/skills/foo"));
+        QCOMPARE(guardBackend.formatDisplayPath(env.home()), QString("~"));
+        QCOMPARE(guardBackend.formatDisplayPath("/usr/share/foo"), QString("/usr/share/foo"));
+        QCOMPARE(guardBackend.formatDisplayText(env.home() + "/a " + env.home() + "2/b"),
+                 QString("~/a ") + env.home() + QString("2/b"));
+        guardBackend.runRestoreCleanup(env.home() + "/missing-manifest.json", false);
+        QVERIFY(!guardBackend.auditBusy());
+        QVERIFY(guardBackend.auditError().contains("~/missing-manifest.json"));
+        QVERIFY(!guardBackend.auditError().contains(env.home()));
+
+        // Verify real Main.qml opens on Skills Audit tab with zero QML warnings and switches 1/2/3/4 cleanly.
+        qputenv("OPINIONATED_AUDIT_SCRIPT", realScript.toUtf8());
+        const QString userSkillDir = env.home() + "/.claude/skills/qml-test-skill";
+        QVERIFY(QDir().mkpath(userSkillDir));
+        QVERIFY(write(userSkillDir + "/SKILL.md", "---\nname: qml-test-skill\n---\n\n# QML Skill\n"));
+
+        const QString upDb = env.path() + "/up.db";
+        const QString locDb = env.path() + "/loc/local.db";
+        createSyntheticUpstreamDb(upDb, "demo", "Demo", "demo-1", "Demo Record");
+
+        Translator translator(env.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(env.path());
+        Backend backend(regPath, nullptr, false);
+        QVERIFY(backend.addPack("demo", "Demo", "Demo pack", upDb, locDb, "", "", ""));
+        backend.selectPack("demo");
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("initialTab", QStringLiteral("audit"));
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QCOMPARE(window->property("mode").toInt(), 3);
+        QVERIFY(item(window->contentItem(), "tabAudit") != nullptr);
+        QVERIFY(item(window->contentItem(), "auditView") != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy() && backend.auditReport().contains("summary"), 15000);
+        QCOMPARE(backend.auditReport().value("summary").toMap().value("unique_skills").toInt(), 1);
+
+        QTest::keyClick(window, '1');
+        QCOMPARE(window->property("mode").toInt(), 0);
+        QTest::keyClick(window, '4');
+        QCOMPARE(window->property("mode").toInt(), 3);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
     }
 };
 

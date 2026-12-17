@@ -31,7 +31,7 @@ int main(int argc, char *argv[]) {
     parser.addHelpOption();
     parser.addVersionOption();
     QCommandLineOption packOpt(QStringList{"p", "pack"}, "Select a registered pack by id on startup.", "id");
-    QCommandLineOption tabOpt(QStringList{"t", "tab"}, "Start on tab: upstream, local, or maintenance.", "name");
+    QCommandLineOption tabOpt(QStringList{"t", "tab"}, "Start on tab: upstream, local, maintenance, audit, or drift.", "name");
     parser.addOption(packOpt);
     parser.addOption(tabOpt);
     parser.process(app);

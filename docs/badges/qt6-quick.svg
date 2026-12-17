@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="20" role="img" aria-label="desktop: Qt 6 Quick">
+  <rect width="58" height="20" rx="3" fill="#2a2d3a"/>
+  <rect x="54" width="78" height="20" rx="3" fill="#267349"/>
+  <rect x="54" width="4" height="20" fill="#267349"/>
+  <g fill="#f4f6fb" text-anchor="middle" font-family="DejaVu Sans,Verdana,sans-serif" font-size="11">
+    <text x="29" y="14">desktop</text>
+    <text x="93" y="14" font-weight="600">Qt 6 Quick</text>
+  </g>
+</svg>

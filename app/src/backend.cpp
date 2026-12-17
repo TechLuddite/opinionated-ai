@@ -36,8 +36,34 @@
 namespace {
 
 std::atomic<int> g_connSeq{1};
-constexpr int kMaxProcStdoutBytes = 1048576;  // 1 MiB cap for captured stdout
+constexpr int kMaxProcStdoutBytes = 1048576;       // 1 MiB cap for maintenance stdout
+constexpr int kMaxAuditStdoutBytes = 4 * 1048576;  // 4 MiB cap for audit/diff JSON stdout
+constexpr int kMaxAuditStderrBytes = 256 * 1024;   // 256 KiB cap for audit stderr
 constexpr int kProcTimeoutMs = 60000;
+
+QString defaultDataRoot() {
+    const QString xdg = qEnvironmentVariable("XDG_DATA_HOME").trimmed();
+    const QString base = xdg.isEmpty() ? (QDir::homePath() + QStringLiteral("/.local/share")) : xdg;
+    return QDir::cleanPath(base + QStringLiteral("/opinionated"));
+}
+
+void stripPythonOverrideEnv(QProcessEnvironment &env) {
+    for (const char *k : {
+             "PYTHONPATH",
+             "PYTHONHOME",
+             "PYTHONSTARTUP",
+             "PYTHONINSPECT",
+             "PYTHONUSERBASE",
+             "PYTHONEXECUTABLE",
+             "PYTHONOPTIMIZE",
+         }) {
+        env.remove(QString::fromLatin1(k));
+    }
+}
+
+bool containsNulByte(const QString &s) {
+    return s.contains(QChar('\0'));
+}
 
 const char kLocalFtsSql[] =
     "CREATE VIRTUAL TABLE IF NOT EXISTS local_fts USING fts5(\n"
@@ -4926,6 +4952,92 @@ Backend::Backend(const QString &registryPath, QObject *parent, bool autoDiscover
                 }
             });
 
+    m_auditTimeout.setSingleShot(true);
+    m_auditTimeout.setInterval(kProcTimeoutMs);
+    m_auditKillTimer.setSingleShot(true);
+    m_auditKillTimer.setInterval(5000);
+    connect(&m_auditKillTimer, &QTimer::timeout, this, [this] {
+        if (m_auditProc.state() != QProcess::NotRunning)
+            m_auditProc.kill();
+    });
+    connect(&m_auditTimeout, &QTimer::timeout, this, [this] {
+        if (m_auditProc.state() != QProcess::NotRunning) {
+            setAuditError(QStringLiteral("%1 timed out after %2s").arg(m_auditBusyAction).arg(kProcTimeoutMs / 1000));
+            appendLog(m_auditError);
+            m_auditProc.terminate();
+            m_auditKillTimer.start();
+        }
+    });
+
+    connect(&m_auditProc, &QProcess::readyReadStandardOutput, this, [this] {
+        const QByteArray chunk = m_auditProc.readAllStandardOutput();
+        if (!m_auditStdoutTruncated) {
+            const int remaining = kMaxAuditStdoutBytes - m_auditStdout.size();
+            if (remaining > 0)
+                m_auditStdout.append(chunk.left(remaining));
+            if (chunk.size() > remaining)
+                m_auditStdoutTruncated = true;
+        }
+    });
+    connect(&m_auditProc, &QProcess::readyReadStandardError, this, [this] {
+        const QByteArray chunk = m_auditProc.readAllStandardError();
+        const int remaining = kMaxAuditStderrBytes - m_auditStderr.size();
+        if (remaining > 0)
+            m_auditStderr.append(chunk.left(remaining));
+    });
+    connect(&m_auditProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            m_auditTimeout.stop();
+            m_auditKillTimer.stop();
+            const QString failedAction = m_auditBusyAction;
+            m_auditOp = AuditOp::None;
+            m_auditTargetPackId.clear();
+            m_auditTargetManifest.clear();
+            m_pendingImportPreviewParams.clear();
+            m_auditStdout.clear();
+            m_auditStdoutTruncated = false;
+            m_auditStderr.clear();
+            m_auditLocker.reset();
+            m_auditBusy = false;
+            m_auditBusyAction.clear();
+            emit auditBusyChanged();
+
+            const QString errMsg = QStringLiteral("%1 failed to start: %2").arg(failedAction, m_auditProc.errorString());
+            appendLog(errMsg);
+            setAuditError(errMsg);
+            setLastError(errMsg);
+            setNotice(QStringLiteral("%1 failed to start").arg(failedAction));
+        }
+    });
+    connect(&m_auditProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus status) {
+                m_auditTimeout.stop();
+                m_auditKillTimer.stop();
+                const AuditOp op = m_auditOp;
+                const QString action = m_auditBusyAction;
+                const QString targetPackId = m_auditTargetPackId;
+                const QString targetManifest = m_auditTargetManifest;
+                const QByteArray stdoutData = m_auditStdout;
+                const bool stdoutTruncated = m_auditStdoutTruncated;
+                const QByteArray stderrData = m_auditStderr;
+
+                m_auditOp = AuditOp::None;
+                m_auditTargetPackId.clear();
+                m_auditTargetManifest.clear();
+                m_auditStdout.clear();
+                m_auditStdoutTruncated = false;
+                m_auditStderr.clear();
+                m_auditLocker.reset();
+                m_auditBusy = false;
+                m_auditBusyAction.clear();
+                emit auditBusyChanged();
+
+                const QVariantMap previewParams = m_pendingImportPreviewParams;
+                m_pendingImportPreviewParams.clear();
+                handleAuditProcessFinished(op, action, code, status, stdoutData, stdoutTruncated,
+                                           stderrData, targetPackId, targetManifest, previewParams);
+            });
+
     if (!initRegistry()) {
         computeStatus();
         return;
@@ -5038,6 +5150,7 @@ void Backend::applyPostProcessRegistryReload(const PackRecord &finishedPackRecor
                 if (reloadedActive.id.isEmpty()) {
                     m_activePack.cliPath.clear();
                     m_activePack.packRoot.clear();
+                    m_activePack.packRootExplicit = false;
                     m_activePack.repoDir.clear();
                     m_activePack.upstreamRepo.clear();
                     m_activePack.expectedRouters.clear();
@@ -5047,6 +5160,7 @@ void Backend::applyPostProcessRegistryReload(const PackRecord &finishedPackRecor
                     m_activePack.description = reloadedActive.description;
                     m_activePack.cliPath = reloadedActive.cliPath;
                     m_activePack.packRoot = reloadedActive.packRoot;
+                    m_activePack.packRootExplicit = reloadedActive.packRootExplicit;
                     m_activePack.repoDir = reloadedActive.repoDir;
                     m_activePack.upstreamRepo = reloadedActive.upstreamRepo;
                     m_activePack.expectedRouters = reloadedActive.expectedRouters;
@@ -5169,6 +5283,15 @@ Backend::~Backend() {
         m_proc.kill();
         m_proc.waitForFinished(1000);
     }
+    if (m_auditProc.state() != QProcess::NotRunning) {
+        m_auditTimeout.stop();
+        m_auditKillTimer.stop();
+        m_auditProc.terminate();
+        if (!m_auditProc.waitForFinished(3000)) {
+            m_auditProc.kill();
+            m_auditProc.waitForFinished(1000);
+        }
+    }
     closeActivePackDatabases();
     if (QSqlDatabase::contains(m_regConnName))
         QSqlDatabase::removeDatabase(m_regConnName);
@@ -5216,7 +5339,8 @@ bool Backend::packRegistrationsEqual(const PackRecord &a, const PackRecord &b) {
         && a.packRoot == b.packRoot
         && a.repoDir == b.repoDir
         && a.upstreamRepo == b.upstreamRepo
-        && a.expectedRouters == b.expectedRouters;
+        && a.expectedRouters == b.expectedRouters
+        && a.packRootExplicit == b.packRootExplicit;
 }
 
 bool Backend::initRegistry() {
@@ -5727,6 +5851,7 @@ void Backend::loadPacksFromRegistry() {
             rec.upstreamDb = absoluteNormalizedPath(rawUp);
             rec.localDb = absoluteNormalizedPath(rawLoc);
             rec.cliPath = rawCli.isEmpty() ? QString() : absoluteNormalizedPath(rawCli);
+            rec.packRootExplicit = !rawPackRoot.isEmpty();
             rec.packRoot = rawPackRoot.isEmpty() ? QString() : absoluteNormalizedPath(rawPackRoot);
             rec.repoDir = rawRepo.isEmpty() ? QString() : absoluteNormalizedPath(rawRepo);
             rec.upstreamRepo = q.value(8).toString();
@@ -6180,6 +6305,7 @@ QVariantMap Backend::packSnapshotForConfirm(const QString &packId) const {
                 {"localDb", rec.localDb},
                 {"cliPath", rec.cliPath},
                 {"packRoot", rec.packRoot},
+                {"packRootExplicit", rec.packRootExplicit},
                 {"repoDir", rec.repoDir},
                 {"upstreamRepo", rec.upstreamRepo},
                 {"expectedRouters", rec.expectedRouters},
@@ -6207,6 +6333,9 @@ bool Backend::removePack(const QString &packId, const QVariantMap &expectedRegis
         expectedRec.localDb = expectedRegistration.value(QStringLiteral("localDb")).toString();
         expectedRec.cliPath = expectedRegistration.value(QStringLiteral("cliPath")).toString();
         expectedRec.packRoot = expectedRegistration.value(QStringLiteral("packRoot")).toString();
+        expectedRec.packRootExplicit = expectedRegistration.contains(QStringLiteral("packRootExplicit"))
+            ? expectedRegistration.value(QStringLiteral("packRootExplicit")).toBool()
+            : !expectedRec.packRoot.isEmpty();
         expectedRec.repoDir = expectedRegistration.value(QStringLiteral("repoDir")).toString();
         expectedRec.upstreamRepo = expectedRegistration.value(QStringLiteral("upstreamRepo")).toString();
         expectedRec.expectedRouters = expectedRegistration.value(QStringLiteral("expectedRouters")).toString();
@@ -6279,6 +6408,7 @@ bool Backend::removePack(const QString &packId, const QVariantMap &expectedRegis
         liveRec.upstreamDb = QFileInfo(rawUp).isAbsolute() ? absoluteNormalizedPath(rawUp) : rawUp;
         liveRec.localDb = QFileInfo(rawLoc).isAbsolute() ? absoluteNormalizedPath(rawLoc) : rawLoc;
         liveRec.cliPath = rawCli.isEmpty() ? QString() : (QFileInfo(rawCli).isAbsolute() ? absoluteNormalizedPath(rawCli) : rawCli);
+        liveRec.packRootExplicit = !rawPackRoot.isEmpty();
         liveRec.packRoot = rawPackRoot.isEmpty() ? QString() : (QFileInfo(rawPackRoot).isAbsolute() ? absoluteNormalizedPath(rawPackRoot) : rawPackRoot);
         liveRec.repoDir = rawRepo.isEmpty() ? QString() : (QFileInfo(rawRepo).isAbsolute() ? absoluteNormalizedPath(rawRepo) : rawRepo);
         liveRec.upstreamRepo = liveQ.value(8).toString();
@@ -10061,7 +10191,7 @@ void Backend::invalidateUpdateCacheForPackAndCheckout(const QString &packId, con
 void Backend::startProcess(const QString &action, const QString &program, const QStringList &args,
                            bool parseStatusJson, bool reloadUpstreamAfter, bool reloadLocalAfter,
                            bool isVerifiedInstaller) {
-    if (m_busy)
+    if (m_busy || m_auditBusy)
         return;
     auto clearUpdateCacheOnPreflightFail = [&]() {
         if (parseStatusJson && !m_activePackId.isEmpty()) {
@@ -10185,7 +10315,7 @@ void Backend::startProcess(const QString &action, const QString &program, const 
 }
 
 bool Backend::revalidateActivePackRegistrationForMaintenance(const std::function<void()> &onValidated, QString *errOut) {
-    if (m_busy || m_activePackId.isEmpty())
+    if (m_busy || m_auditBusy || m_activePackId.isEmpty())
         return false;
     if (t_beforeMaintenanceLockAcquireHook) {
         auto hook = std::move(t_beforeMaintenanceLockAcquireHook);
@@ -10218,6 +10348,7 @@ bool Backend::revalidateActivePackRegistrationForMaintenance(const std::function
             m_pendingActivePackReload = true;
             m_activePack.cliPath.clear();
             m_activePack.packRoot.clear();
+            m_activePack.packRootExplicit = false;
             m_activePack.repoDir.clear();
             m_activePack.upstreamRepo.clear();
             m_activePack.expectedRouters.clear();
@@ -10240,6 +10371,7 @@ bool Backend::revalidateActivePackRegistrationForMaintenance(const std::function
             m_activePack.description = reloadedActive.description;
             m_activePack.cliPath = reloadedActive.cliPath;
             m_activePack.packRoot = reloadedActive.packRoot;
+            m_activePack.packRootExplicit = reloadedActive.packRootExplicit;
             m_activePack.repoDir = reloadedActive.repoDir;
             m_activePack.upstreamRepo = reloadedActive.upstreamRepo;
             m_activePack.expectedRouters = reloadedActive.expectedRouters;
@@ -10284,7 +10416,7 @@ void Backend::runDiscoverSave() {
 }
 
 void Backend::runCheckUpdates() {
-    if (m_busy)
+    if (m_busy || m_auditBusy)
         return;
     const QString requestedPackId = m_activePackId;
     QString regErr;
@@ -10550,4 +10682,741 @@ QString Backend::renderAssetBody(const QString &body, const QString &pathOrTitle
     if (!lang.isEmpty())
         return renderCodeBlockToHtml(body, lang, palette);
     return renderMarkdownToHtml(body, palette);
+}
+
+QString Backend::renderDiff(const QString &diffText, const QVariantMap &palette) const {
+    return renderCodeBlockToHtml(diffText, QStringLiteral("diff"), palette);
+}
+
+void Backend::setAuditError(const QString &err) {
+    if (m_auditError == err)
+        return;
+    m_auditError = err;
+    emit auditChanged();
+}
+
+QString Backend::resolveAuditScriptPath(QString *errOut) const {
+    auto verifyCandidate = [&](const QString &rawPath, bool *foundEntryOut) -> QString {
+        if (foundEntryOut)
+            *foundEntryOut = false;
+        const QString trimmed = rawPath.trimmed();
+        if (trimmed.isEmpty() || containsNulByte(trimmed)) {
+            if (errOut)
+                *errOut = QStringLiteral("Invalid empty or NUL-containing audit script path");
+            return {};
+        }
+        const QString abs = absoluteNormalizedPath(trimmed);
+        if (abs.isEmpty() || !abs.startsWith('/')) {
+            if (errOut)
+                *errOut = QStringLiteral("Audit script path must be absolute: %1").arg(rawPath);
+            return {};
+        }
+        struct stat st {};
+        const QByteArray rawBa = QFile::encodeName(abs);
+        if (::lstat(rawBa.constData(), &st) != 0) {
+            if (errno != ENOENT && foundEntryOut)
+                *foundEntryOut = true;
+            if (errOut) {
+                *errOut = QStringLiteral("Cannot inspect audit script %1: %2")
+                              .arg(abs, QString::fromLocal8Bit(std::strerror(errno)));
+            }
+            return {};
+        }
+        if (foundEntryOut)
+            *foundEntryOut = true;
+        if (S_ISLNK(st.st_mode)) {
+            if (errOut)
+                *errOut = QStringLiteral("Refusing symlinked audit script: %1").arg(abs);
+            return {};
+        }
+        if (!S_ISREG(st.st_mode)) {
+            if (errOut)
+                *errOut = QStringLiteral("Audit script is not a regular file: %1").arg(abs);
+            return {};
+        }
+        const uid_t myUid = ::geteuid();
+        if (st.st_uid != myUid && st.st_uid != 0) {
+            if (errOut)
+                *errOut = QStringLiteral("Refusing untrusted owner on audit script: %1").arg(abs);
+            return {};
+        }
+        if ((st.st_mode & 0022) != 0) {
+            if (errOut)
+                *errOut = QStringLiteral("Refusing group- or world-writable audit script: %1").arg(abs);
+            return {};
+        }
+        if (QFileInfo(abs).fileName() != QStringLiteral("audit.py")) {
+            if (errOut)
+                *errOut = QStringLiteral("Refusing unexpected audit script filename: %1").arg(abs);
+            return {};
+        }
+        if (!validateDirAncestry(QFileInfo(abs).path(), errOut, true))
+            return {};
+        if (::access(rawBa.constData(), R_OK) != 0) {
+            if (errOut)
+                *errOut = QStringLiteral("Audit script is not readable: %1").arg(abs);
+            return {};
+        }
+        return abs;
+    };
+
+    if (qEnvironmentVariableIsSet("OPINIONATED_AUDIT_SCRIPT")) {
+        const QString envPath = qEnvironmentVariable("OPINIONATED_AUDIT_SCRIPT");
+        return verifyCandidate(envPath, nullptr);
+    }
+
+    QStringList candidates;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        candidates << (appDir + QStringLiteral("/../../skillpack/audit.py"));
+        candidates << (appDir + QStringLiteral("/../skillpack/audit.py"));
+        candidates << (appDir + QStringLiteral("/skillpack/audit.py"));
+        candidates << (appDir + QStringLiteral("/../share/opinionated/skillpack/audit.py"));
+    }
+    const QStringList dataHits = QStandardPaths::locateAll(
+        QStandardPaths::GenericDataLocation, QStringLiteral("opinionated/skillpack/audit.py"));
+    for (const QString &hit : dataHits)
+        candidates << hit;
+    candidates << QStringLiteral("/usr/share/opinionated/skillpack/audit.py");
+
+    QSet<QString> seen;
+    for (const QString &cand : candidates) {
+        const QString cleaned = QDir::cleanPath(cand);
+        if (seen.contains(cleaned))
+            continue;
+        seen.insert(cleaned);
+        bool existsOnDisk = false;
+        const QString okPath = verifyCandidate(cleaned, &existsOnDisk);
+        if (!okPath.isEmpty())
+            return okPath;
+        if (existsOnDisk)
+            return {};
+    }
+
+    if (errOut)
+        *errOut = QStringLiteral("Could not locate verified skillpack/audit.py");
+    return {};
+}
+
+bool Backend::observedPackRegistered() const {
+    for (const PackRecord &rec : m_packRecords) {
+        if (rec.id == QLatin1String("installed-skills"))
+            return true;
+    }
+    return false;
+}
+
+QVariantList Backend::userEditablePacks() const {
+    QVariantList out;
+    const QString droot = defaultDataRoot();
+    for (const PackRecord &rec : m_packRecords) {
+        if (rec.id.isEmpty() || rec.id == QLatin1String("installed-skills"))
+            continue;
+        const QString packDir = droot + QStringLiteral("/packs/") + rec.id;
+        const QFileInfo pdirFi(packDir);
+        const QFileInfo pjFi(packDir + QStringLiteral("/source/pack.json"));
+        const QFileInfo rendFi(packDir + QStringLiteral("/rendered"));
+        if (!pdirFi.isDir() || pdirFi.isSymLink())
+            continue;
+        if (!pjFi.exists() || !pjFi.isFile() || pjFi.isSymLink())
+            continue;
+        if (!rendFi.isDir() || rendFi.isSymLink())
+            continue;
+        if (!rec.packRootExplicit || rec.packRoot.isEmpty())
+            continue;
+        const QString expectedRendered = canonicalPathForCompare(rendFi.filePath());
+        if (canonicalPathForCompare(rec.packRoot) != expectedRendered)
+            continue;
+        out << QVariantMap{
+            {"id", rec.id},
+            {"name", rec.name},
+            {"description", rec.description},
+            {"upstreamDb", rec.upstreamDb},
+            {"localDb", rec.localDb},
+            {"packRoot", rec.packRoot},
+        };
+    }
+    return out;
+}
+
+void Backend::startAuditProcess(AuditOp op, const QString &action, const QStringList &subArgs,
+                                bool passRegistry, const QString &targetPackId,
+                                const QString &targetManifest,
+                                const QVariantMap &pendingPreviewParams) {
+    if (m_auditBusy || m_busy) {
+        const QString msg = QStringLiteral("Another backend action is already running");
+        setAuditError(msg);
+        setNotice(msg);
+        return;
+    }
+    QString scriptErr;
+    const QString auditScript = resolveAuditScriptPath(&scriptErr);
+    if (auditScript.isEmpty()) {
+        const QString safeErr = formatDisplayText(scriptErr);
+        appendLog(safeErr);
+        setAuditError(safeErr);
+        setLastError(safeErr);
+        setNotice(safeErr);
+        return;
+    }
+    const QString pythonBin = QStandardPaths::findExecutable(QStringLiteral("python3"));
+    if (pythonBin.isEmpty()) {
+        const QString err = QStringLiteral("python3 executable not found in PATH");
+        appendLog(err);
+        setAuditError(err);
+        setLastError(err);
+        setNotice(err);
+        return;
+    }
+
+    QStringList fullArgs;
+    fullArgs << QStringLiteral("-I") << auditScript;
+    fullArgs << subArgs;
+    if (passRegistry)
+        fullArgs << QStringLiteral("--registry") << m_registryPath;
+    if (!fullArgs.contains(QStringLiteral("--json")))
+        fullArgs << QStringLiteral("--json");
+
+    for (const QString &a : fullArgs) {
+        if (containsNulByte(a)) {
+            const QString err = QStringLiteral("%1 refused: argument contains NUL byte").arg(action);
+            setAuditError(err);
+            setNotice(err);
+            return;
+        }
+    }
+
+    m_auditBusy = true;
+    m_auditBusyAction = action;
+    m_auditOp = op;
+    m_auditTargetPackId = targetPackId;
+    m_auditTargetManifest = targetManifest;
+    m_pendingImportPreviewParams = (op == AuditOp::ImportPreview) ? pendingPreviewParams : QVariantMap{};
+    m_auditStdout.clear();
+    m_auditStdoutTruncated = false;
+    m_auditStderr.clear();
+    m_auditLocker = std::make_unique<QEventLoopLocker>();
+    setAuditError(QString());
+    emit auditBusyChanged();
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    stripGitOverrideEnv(env);
+    stripPythonOverrideEnv(env);
+    const QStringList existingKeys = env.keys();
+    for (const QString &k : existingKeys) {
+        const QString upper = k.toUpper();
+        if (upper.endsWith(QStringLiteral("_UPSTREAM_DB")) || upper.endsWith(QStringLiteral("_LOCAL_DIR")))
+            env.remove(k);
+    }
+    env.insert(QStringLiteral("OPINIONATED_REGISTRY_DB"), m_registryPath);
+    m_auditProc.setProcessEnvironment(env);
+
+    QStringList loggedArgs;
+    loggedArgs.reserve(subArgs.size());
+    for (const QString &arg : subArgs)
+        loggedArgs << formatDisplayPath(arg);
+    appendLog(QStringLiteral("$ python3 -I audit.py %1").arg(loggedArgs.join(' ')));
+    m_auditTimeout.start();
+    m_auditProc.start(pythonBin, fullArgs);
+}
+
+void Backend::handleAuditProcessFinished(AuditOp op, const QString &action, int code, QProcess::ExitStatus status,
+                                         const QByteArray &stdoutData, bool stdoutTruncated,
+                                         const QByteArray &stderrData, const QString &targetPackId,
+                                         const QString &targetManifest, const QVariantMap &previewParams) {
+    const QString errText = formatDisplayText(QString::fromUtf8(stderrData).trimmed());
+    const bool ok = (status == QProcess::NormalExit && code == 0);
+    if (!ok) {
+        const QString detail = errText.isEmpty()
+            ? QStringLiteral("%1 failed (exit %2)").arg(action).arg(code)
+            : errText;
+        appendLog(detail);
+        setAuditError(detail);
+        setLastError(detail);
+        setNotice(QStringLiteral("%1 failed").arg(action));
+        return;
+    }
+    if (stdoutTruncated) {
+        const QString err = QStringLiteral("%1 JSON output exceeded %2 bytes limit").arg(action).arg(kMaxAuditStdoutBytes);
+        appendLog(err);
+        setAuditError(err);
+        setLastError(err);
+        setNotice(QStringLiteral("%1 output truncated").arg(action));
+        return;
+    }
+    QJsonParseError jerr;
+    const QJsonDocument doc = QJsonDocument::fromJson(stdoutData, &jerr);
+    if (jerr.error != QJsonParseError::NoError || !doc.isObject()) {
+        const QString err = QStringLiteral("%1 returned invalid JSON: %2").arg(action, jerr.errorString());
+        appendLog(err);
+        setAuditError(err);
+        setLastError(err);
+        setNotice(QStringLiteral("%1 returned invalid JSON").arg(action));
+        return;
+    }
+
+    const QVariantMap payload = doc.object().toVariantMap();
+    setAuditError(QString());
+    setLastError(QString());
+
+    switch (op) {
+    case AuditOp::Audit: {
+        m_auditReport = payload;
+        emit auditChanged();
+        const QVariantMap summary = payload.value(QStringLiteral("summary")).toMap();
+        setNotice(QStringLiteral("Skill audit: %1 skills (~%2 active fm tok)")
+                      .arg(summary.value(QStringLiteral("unique_skills")).toInt())
+                      .arg(summary.value(QStringLiteral("active_session_frontmatter_tokens")).toInt()));
+        if (observedPackRegistered())
+            runDiffObserved();
+        break;
+    }
+    case AuditOp::SyncObserved: {
+        loadPacksFromRegistry();
+        if (m_activePackId == QLatin1String("installed-skills")) {
+            if (m_editorDirty) {
+                m_pendingActivePackReload = true;
+                computeStatus();
+            } else {
+                refreshAll();
+            }
+        }
+        setNotice(QStringLiteral("Observed mirror synced (%1 skills)")
+                      .arg(payload.value(QStringLiteral("skill_count")).toInt()));
+        runDiffObserved();
+        break;
+    }
+    case AuditOp::DiffObserved: {
+        m_observedDiff = payload;
+        emit observedDiffChanged();
+        const int modCount = payload.value(QStringLiteral("modified")).toList().size();
+        const int addCount = payload.value(QStringLiteral("added")).toList().size();
+        const int remCount = payload.value(QStringLiteral("removed")).toList().size();
+        const int revCount = payload.value(QStringLiteral("override_review_needed_count")).toInt();
+        setNotice(QStringLiteral("Observed diff: %1 added, %2 modified, %3 removed (%4 override reviews)")
+                      .arg(addCount).arg(modCount).arg(remCount).arg(revCount));
+        break;
+    }
+    case AuditOp::InitPack: {
+        loadPacksFromRegistry();
+        const QString newId = payload.value(QStringLiteral("pack_id")).toString();
+        if (!newId.isEmpty() && !m_editorDirty)
+            selectPack(newId);
+        setNotice(QStringLiteral("Created custom pack '%1'").arg(newId));
+        break;
+    }
+    case AuditOp::ImportPreview: {
+        QVariantMap stamped = payload;
+        for (auto it = previewParams.constBegin(); it != previewParams.constEnd(); ++it)
+            stamped.insert(it.key(), it.value());
+        m_importPreview = stamped;
+        emit importPreviewChanged();
+        const QString scoutStatus = stamped.value(QStringLiteral("scout")).toMap().value(QStringLiteral("status")).toString();
+        setNotice(QStringLiteral("Import preview ready (%1 files, scout=%2)")
+                      .arg(stamped.value(QStringLiteral("file_count")).toInt())
+                      .arg(scoutStatus));
+        break;
+    }
+    case AuditOp::ImportApply: {
+        if (!m_importPreview.isEmpty()) {
+            m_importPreview.clear();
+            emit importPreviewChanged();
+        }
+        loadPacksFromRegistry();
+        if (!targetPackId.isEmpty() && m_activePackId == targetPackId) {
+            if (m_editorDirty) {
+                m_pendingActivePackReload = true;
+                computeStatus();
+            } else {
+                refreshAll();
+            }
+        }
+        const QString tSlug = payload.value(QStringLiteral("target_slug")).toString();
+        setNotice(QStringLiteral("Imported skill '%1' into %2").arg(tSlug, targetPackId));
+        runSkillAudit();
+        break;
+    }
+    case AuditOp::PlanCleanup: {
+        m_cleanupPlan = payload;
+        emit cleanupPlanChanged();
+        setNotice(QStringLiteral("Cleanup plan: %1 displaceable entries (~%2 fm tok saved)")
+                      .arg(payload.value(QStringLiteral("displaceable")).toList().size())
+                      .arg(payload.value(QStringLiteral("saved_frontmatter_tokens")).toInt()));
+        break;
+    }
+    case AuditOp::ApplyCleanup: {
+        m_cleanupPlan = payload;
+        m_lastCleanupManifest = payload.value(QStringLiteral("manifest_path")).toString();
+        emit cleanupPlanChanged();
+        setNotice(QStringLiteral("Displaced %1 skill entries (~%2 fm tok saved)")
+                      .arg(payload.value(QStringLiteral("displaced_count")).toInt())
+                      .arg(payload.value(QStringLiteral("saved_frontmatter_tokens")).toInt()));
+        runSkillAudit();
+        break;
+    }
+    case AuditOp::RestoreCleanup: {
+        if (!targetManifest.isEmpty() && m_lastCleanupManifest == targetManifest)
+            m_lastCleanupManifest.clear();
+        m_cleanupPlan.clear();
+        emit cleanupPlanChanged();
+        setNotice(QStringLiteral("Restored %1 skill entries")
+                      .arg(payload.value(QStringLiteral("restored_count")).toInt()));
+        runSkillAudit();
+        break;
+    }
+    case AuditOp::None:
+        break;
+    }
+}
+
+void Backend::runSkillAudit() {
+    startAuditProcess(AuditOp::Audit, QStringLiteral("Skill audit"), {QStringLiteral("audit"), QStringLiteral("--json")});
+}
+
+void Backend::runSyncObserved() {
+    startAuditProcess(AuditOp::SyncObserved, QStringLiteral("Sync observed mirror"),
+                      {QStringLiteral("sync-observed"), QStringLiteral("--apply"), QStringLiteral("--json")});
+}
+
+void Backend::runDiffObserved() {
+    startAuditProcess(AuditOp::DiffObserved, QStringLiteral("Check observed drift"),
+                      {QStringLiteral("diff-observed"), QStringLiteral("--json")});
+}
+
+void Backend::runInitUserPack(const QString &packId, const QString &name, const QString &description) {
+    if (m_auditBusy || m_busy) {
+        const QString msg = QStringLiteral("Another backend action is already running");
+        setAuditError(msg);
+        setNotice(msg);
+        return;
+    }
+    const QString pid = packId.trimmed();
+    if (!isValidPackId(pid) || pid == QLatin1String("installed-skills")) {
+        const QString err = QStringLiteral("Invalid pack ID '%1' (use lowercase alphanumeric slug, not 'installed-skills')").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    loadPacksFromRegistry();
+    for (const PackRecord &rec : m_packRecords) {
+        if (rec.id == pid) {
+            const QString err = QStringLiteral("Pack ID '%1' is already registered").arg(pid);
+            setAuditError(err);
+            setNotice(err);
+            return;
+        }
+    }
+    if (containsNulByte(name) || containsNulByte(description)) {
+        const QString err = QStringLiteral("Pack name or description contains invalid NUL byte");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("pack-init"), pid};
+    const QString cleanName = name.trimmed();
+    const QString cleanDesc = description.trimmed();
+    if (!cleanName.isEmpty())
+        args << QStringLiteral("--name") << cleanName;
+    if (!cleanDesc.isEmpty())
+        args << QStringLiteral("--description") << cleanDesc;
+    args << QStringLiteral("--json");
+    startAuditProcess(AuditOp::InitPack, QStringLiteral("Initialize pack"), args, true, pid);
+}
+
+void Backend::runImportSkill(const QString &skillPath, const QString &packId, const QString &slug,
+                             bool includeOsStock, bool apply, bool allowScoutFindings, bool skipScout) {
+    const QString sp = skillPath.trimmed();
+    const QString pid = packId.trimmed();
+    const QString cleanSlug = slug.trimmed();
+    if (sp.isEmpty() || containsNulByte(sp) || !QFileInfo(sp).isAbsolute() || sp.startsWith(QLatin1Char('-'))) {
+        const QString err = QStringLiteral("Invalid skill path for import: %1").arg(formatDisplayPath(skillPath));
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    if (!isValidPackId(pid) || pid == QLatin1String("installed-skills")) {
+        const QString err = QStringLiteral("Invalid target user pack '%1'").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    bool pidEditable = false;
+    for (const QVariant &v : userEditablePacks()) {
+        if (v.toMap().value(QStringLiteral("id")).toString() == pid) {
+            pidEditable = true;
+            break;
+        }
+    }
+    if (!pidEditable) {
+        const QString err = QStringLiteral("Target user pack '%1' is missing, unregistered, or not editable").arg(pid);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    if (!cleanSlug.isEmpty() && !isValidSlug(cleanSlug)) {
+        const QString err = QStringLiteral("Invalid target slug '%1'").arg(slug);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+
+    QVariantMap pendingPreview;
+    QString sourceSha;
+    if (apply) {
+        sourceSha = m_importPreview.value(QStringLiteral("source_sha256")).toString().trimmed().toLower();
+        static const QRegularExpression shaRe(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+        const bool previewValid = !m_importPreview.isEmpty()
+            && m_importPreview.value(QStringLiteral("requested_skill_path")).toString() == sp
+            && m_importPreview.value(QStringLiteral("requested_pack_id")).toString() == pid
+            && m_importPreview.value(QStringLiteral("requested_slug")).toString() == cleanSlug
+            && m_importPreview.value(QStringLiteral("requested_include_os_stock")).toBool() == includeOsStock
+            && m_importPreview.value(QStringLiteral("requested_allow_scout_findings")).toBool() == allowScoutFindings
+            && m_importPreview.value(QStringLiteral("requested_skip_scout")).toBool() == skipScout
+            && shaRe.match(sourceSha).hasMatch();
+        if (!previewValid) {
+            const QString err = QStringLiteral("Import preview is missing or stale for the current settings; run Preview first");
+            setAuditError(err);
+            setNotice(err);
+            return;
+        }
+    } else {
+        pendingPreview = QVariantMap{
+            {QStringLiteral("requested_skill_path"), sp},
+            {QStringLiteral("requested_pack_id"), pid},
+            {QStringLiteral("requested_slug"), cleanSlug},
+            {QStringLiteral("requested_include_os_stock"), includeOsStock},
+            {QStringLiteral("requested_allow_scout_findings"), allowScoutFindings},
+            {QStringLiteral("requested_skip_scout"), skipScout},
+        };
+    }
+
+    QStringList args{QStringLiteral("import-skill"), sp, QStringLiteral("--pack"), pid};
+    if (!cleanSlug.isEmpty())
+        args << QStringLiteral("--slug") << cleanSlug;
+    if (includeOsStock)
+        args << QStringLiteral("--include-os-stock");
+    if (skipScout)
+        args << QStringLiteral("--skip-scout");
+    if (allowScoutFindings)
+        args << QStringLiteral("--allow-scout-findings");
+    if (apply) {
+        args << QStringLiteral("--expected-source-sha256") << sourceSha;
+        args << QStringLiteral("--apply");
+    }
+    args << QStringLiteral("--json");
+
+    startAuditProcess(apply ? AuditOp::ImportApply : AuditOp::ImportPreview,
+                      apply ? QStringLiteral("Import skill") : QStringLiteral("Preview skill import"),
+                      args, true, pid, {}, pendingPreview);
+}
+
+void Backend::clearImportPreview() {
+    if (m_importPreview.isEmpty())
+        return;
+    m_importPreview.clear();
+    emit importPreviewChanged();
+}
+
+void Backend::clearCleanupPlan() {
+    if (m_cleanupPlan.isEmpty())
+        return;
+    m_cleanupPlan.clear();
+    emit cleanupPlanChanged();
+}
+
+QString Backend::formatDisplayPath(const QString &path) const {
+    const QString home = QDir::homePath();
+    if (home.isEmpty())
+        return path;
+    if (path == home)
+        return QStringLiteral("~");
+    const QString prefix = home.endsWith('/') ? home : (home + QLatin1Char('/'));
+    if (path.startsWith(prefix))
+        return QStringLiteral("~/") + path.mid(prefix.size());
+    return path;
+}
+
+QString Backend::formatDisplayText(const QString &text) const {
+    const QString homeDir = QDir::homePath();
+    if (homeDir.isEmpty() || homeDir.size() <= 1 || text.isEmpty())
+        return text;
+    const QString cleanHome = homeDir.endsWith(QLatin1Char('/')) ? homeDir.chopped(1) : homeDir;
+    const QRegularExpression homeRe(QRegularExpression::escape(cleanHome) + QStringLiteral("(?=/|$|[\\s'\"\\):,\\];])"));
+    QString out = text;
+    out.replace(homeRe, QStringLiteral("~"));
+    return out;
+}
+
+void Backend::runPlanCleanup(const QString &packId, bool includeOsStock) {
+    const QString pid = packId.trimmed();
+    if (!pid.isEmpty() && (!isValidPackId(pid) || pid == QLatin1String("installed-skills"))) {
+        const QString err = QStringLiteral("Invalid cleanup pack filter '%1'").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("cleanup")};
+    if (!pid.isEmpty())
+        args << QStringLiteral("--pack") << pid;
+    if (includeOsStock)
+        args << QStringLiteral("--include-os-stock");
+    args << QStringLiteral("--json");
+    startAuditProcess(AuditOp::PlanCleanup, QStringLiteral("Plan skill cleanup"), args, true, pid);
+}
+
+void Backend::runApplyCleanup(const QString &packId, bool includeOsStock) {
+    const QString pid = packId.trimmed();
+    if (!pid.isEmpty() && (!isValidPackId(pid) || pid == QLatin1String("installed-skills"))) {
+        const QString err = QStringLiteral("Invalid cleanup pack filter '%1'").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    const QString expectedScope = pid.isEmpty() ? QStringLiteral("*") : pid;
+    const QString planSha = m_cleanupPlan.value(QStringLiteral("plan_sha256")).toString().trimmed().toLower();
+    static const QRegularExpression shaRe(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+    const bool planMatches = !m_cleanupPlan.isEmpty()
+        && !m_cleanupPlan.value(QStringLiteral("apply")).toBool()
+        && m_cleanupPlan.value(QStringLiteral("pack_id")).toString() == expectedScope
+        && m_cleanupPlan.value(QStringLiteral("include_os_stock")).toBool() == includeOsStock
+        && shaRe.match(planSha).hasMatch();
+    if (!planMatches) {
+        const QString err = QStringLiteral("Cleanup preview is missing, stale, or already applied for this scope; run Preview Cleanup first");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("cleanup")};
+    if (!pid.isEmpty())
+        args << QStringLiteral("--pack") << pid;
+    if (includeOsStock)
+        args << QStringLiteral("--include-os-stock");
+    args << QStringLiteral("--expected-plan-sha256") << planSha;
+    args << QStringLiteral("--apply") << QStringLiteral("--json");
+    startAuditProcess(AuditOp::ApplyCleanup, QStringLiteral("Apply skill cleanup"), args, true, pid);
+}
+
+void Backend::runRestoreCleanup(const QString &manifestPath, bool force) {
+    const QString mp = manifestPath.trimmed();
+    if (mp.isEmpty() || containsNulByte(mp) || !QFileInfo(mp).isAbsolute() || mp.startsWith(QLatin1Char('-'))) {
+        const QString err = QStringLiteral("Invalid cleanup manifest path: %1").arg(formatDisplayPath(manifestPath));
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    struct stat st {};
+    if (::lstat(QFile::encodeName(mp).constData(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)
+        || st.st_uid != ::geteuid()) {
+        const QString err = QStringLiteral("Refusing missing, symlinked, or untrusted cleanup manifest: %1")
+                                .arg(formatDisplayPath(mp));
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("restore"), mp};
+    if (force)
+        args << QStringLiteral("--force");
+    args << QStringLiteral("--json");
+    startAuditProcess(AuditOp::RestoreCleanup, QStringLiteral("Restore cleaned skills"), args, false, {}, mp);
+}
+
+QString Backend::resolveObservedSlugForKey(const QString &slugOrCanonicalKey) const {
+    const QString clean = slugOrCanonicalKey.trimmed();
+    if (clean.isEmpty())
+        return {};
+    if (!clean.contains(':') && !clean.startsWith('/'))
+        return clean;
+    if (clean.startsWith(QStringLiteral("skill:")))
+        return clean.mid(6);
+
+    if (m_activePack.id != QLatin1String("installed-skills") || m_activePack.upstreamDb.isEmpty())
+        return {};
+    const QString manifestPath = QFileInfo(m_activePack.upstreamDb).path() + QStringLiteral("/snapshot-manifest.json");
+    struct stat st {};
+    const QByteArray rawBa = QFile::encodeName(manifestPath);
+    if (::lstat(rawBa.constData(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)
+        || (st.st_uid != ::geteuid() && st.st_uid != 0) || st.st_size > 128LL * 1024 * 1024) {
+        return {};
+    }
+    QFile f(manifestPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject())
+        return {};
+    const QJsonArray skills = doc.object().value(QStringLiteral("skills")).toArray();
+    for (const QJsonValue &sv : skills) {
+        const QJsonObject obj = sv.toObject();
+        if (obj.value(QStringLiteral("canonical_key")).toString() == clean
+            || obj.value(QStringLiteral("resolved_dir")).toString() == clean) {
+            return obj.value(QStringLiteral("slug")).toString();
+        }
+    }
+    return {};
+}
+
+bool Backend::openObservedSkill(const QString &slugOrCanonicalKey) {
+    if (m_editorDirty) {
+        setNotice(QStringLiteral("Save or discard local edits before switching to observed skills"));
+        return false;
+    }
+    if (!observedPackRegistered()) {
+        setNotice(QStringLiteral("Observed skills pack is not registered; run Sync Observed Mirror first"));
+        return false;
+    }
+    if (m_activePackId != QLatin1String("installed-skills")) {
+        if (!selectPack(QStringLiteral("installed-skills")))
+            return false;
+    }
+    if (!m_upstreamHealthy || !m_hasSkills)
+        return false;
+
+    const QString key = slugOrCanonicalKey.trimmed();
+    if (key.isEmpty()) {
+        setUpstreamSection(QStringLiteral("skills"));
+        setUpstreamSearch(QString());
+        return true;
+    }
+    const QString resolved = resolveObservedSlugForKey(key);
+    if (resolved.isEmpty()) {
+        setNotice(QStringLiteral("Observed skill '%1' not found in snapshot; try Sync Observed Mirror").arg(key));
+        return false;
+    }
+    if (openUpstreamBySlug(QStringLiteral("skill:") + resolved))
+        return true;
+    setNotice(QStringLiteral("Observed skill '%1' not found in upstream.db; try Sync Observed Mirror").arg(resolved));
+    return false;
+}
+
+bool Backend::openObservedOverride(const QString &overrideId) {
+    const QString oid = overrideId.trimmed();
+    if (oid.isEmpty())
+        return false;
+    if (m_editorDirty) {
+        setNotice(QStringLiteral("Save or discard local edits before opening override"));
+        return false;
+    }
+    if (!observedPackRegistered()) {
+        setNotice(QStringLiteral("Observed skills pack is not registered"));
+        return false;
+    }
+    if (m_activePackId != QLatin1String("installed-skills")) {
+        if (!selectPack(QStringLiteral("installed-skills")))
+            return false;
+    }
+    setLocalKindFilter(QStringLiteral("all"));
+    setLocalSearch(QString());
+    bool exists = false;
+    for (const QVariant &itemVar : m_localItems) {
+        if (itemVar.toMap().value(QStringLiteral("id")).toString() == oid) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) {
+        setNotice(QStringLiteral("Local override '%1' not found in installed-skills local.db").arg(oid));
+        return false;
+    }
+    selectLocal(oid);
+    return m_selectedLocalId == oid;
 }

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1005,7 +1006,7 @@ class AuditWorkflowTests(unittest.TestCase):
             prev_pack_json = (droot / "packs" / "p2" / "source" / "pack.json").read_text(encoding="utf-8")
             prev_up_bytes = Path(first["upstream_db"]).read_bytes()
             (ctx["user_skill"] / "SKILL.md").write_text("---\nname: custom-scout\ndescription: v2.\n---\n\n# V2\n", encoding="utf-8")
-            with mock.patch("skillpack.audit.engine.register_pack", side_effect=RuntimeError("late register boom")):
+            with mock.patch("skillpack.audit._register_pack_locked", side_effect=RuntimeError("late register boom")):
                 with self.assertRaises(RuntimeError):
                     audit.import_skill_to_pack(
                         ctx["user_skill"],
@@ -1027,7 +1028,7 @@ class AuditWorkflowTests(unittest.TestCase):
             prev_fresh_json = fresh_pack_json.read_text(encoding="utf-8")
             self.assertNotIn("default_skill", json.loads(prev_fresh_json))
             fresh_up_bytes = (droot / "packs" / "p2-fresh" / "rendered" / "p2-fresh" / "data" / "upstream.db").read_bytes()
-            with mock.patch("skillpack.audit.engine.register_pack", side_effect=RuntimeError("late register boom")):
+            with mock.patch("skillpack.audit._register_pack_locked", side_effect=RuntimeError("late register boom")):
                 with self.assertRaises(RuntimeError):
                     audit.import_skill_to_pack(
                         ctx["user_skill"],
@@ -1070,7 +1071,7 @@ class AuditWorkflowTests(unittest.TestCase):
                     raise OSError("cannot move prev-skill back")
                 return real_replace(src, dst)
 
-            with mock.patch("skillpack.audit.engine.register_pack", side_effect=RuntimeError("late register boom")):
+            with mock.patch("skillpack.audit._register_pack_locked", side_effect=RuntimeError("late register boom")):
                 with mock.patch("skillpack.audit.os.replace", side_effect=fail_restore_skill):
                     with self.assertRaises(RuntimeError):
                         audit.import_skill_to_pack(
@@ -1666,6 +1667,529 @@ class AuditWorkflowTests(unittest.TestCase):
             m2 = json.loads(manifest_p.read_text(encoding="utf-8"))
             b_slug_2 = next(sk["slug"] for sk in m2["skills"] if sk["name"] == "foo_bar")
             self.assertEqual(b_slug_1, b_slug_2)
+
+    def test_round2_cleanup_plan_digest_sigterm_and_duplicate_pack_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = self._setup_fake_home(root)
+            home = ctx["home"]
+            droot = ctx["data_root"]
+            reg = ctx["registry_db"]
+            stock_pfx = ctx["stock_prefixes"]
+
+            # F11: Reject pack_id already registered in registry.db even if packs/<id> doesn't exist
+            ext_droot = root / "ext_droot"
+            audit.init_user_pack("ext-pack", home_dir=home, data_root=ext_droot, registry_path=reg)
+            with self.assertRaises(FileExistsError):
+                audit.init_user_pack("ext-pack", home_dir=home, data_root=droot, registry_path=reg)
+            self.assertFalse((droot / "packs" / "ext-pack").exists())
+
+            # F1: Reject cleanup --apply when eligible skill set changes after preview
+            audit.init_user_pack("user-a", home_dir=home, data_root=droot, registry_path=reg)
+            s1 = _write_skill(home / ".claude" / "skills", "shared-tool", body="Same body\n")
+            audit.import_skill_to_pack(
+                s1, "user-a", apply=True, skip_scout=True, home_dir=home, data_root=droot, registry_path=reg
+            )
+            prev = audit.apply_cleanup(
+                pack_id="user-a",
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertEqual(len(prev["displaceable"]), 1)
+            plan_sha = prev["plan_sha256"]
+            self.assertRegex(plan_sha, r"^[0-9a-f]{64}$")
+
+            s2 = _write_skill(home / ".codex" / "skills", "shared-tool", body="Same body\n")
+            with self.assertRaisesRegex(ValueError, "changed since preview"):
+                audit.apply_cleanup(
+                    pack_id="user-a",
+                    apply=True,
+                    expected_plan_sha256=plan_sha,
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=stock_pfx,
+                )
+            self.assertTrue((s1 / "SKILL.md").is_file())
+            self.assertTrue((s2 / "SKILL.md").is_file())
+
+            # F2: Cooperative SIGTERM triggers cleanup rollback and exits 143 cleanly
+            s3 = _write_skill(home / ".claude" / "skills", "second-tool", body="Rollback body\n")
+            audit.import_skill_to_pack(
+                s3, "user-a", apply=True, skip_scout=True, home_dir=home, data_root=droot, registry_path=reg
+            )
+            orig_move = shutil.move
+            moved_once = False
+
+            def move_then_sigterm(src, dst):
+                nonlocal moved_once
+                orig_move(src, dst)
+                if not moved_once:
+                    moved_once = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            with mock.patch("skillpack.audit.shutil.move", side_effect=move_then_sigterm):
+                rc = audit.main([
+                    "cleanup",
+                    "--pack", "user-a",
+                    "--apply",
+                    "--home", str(home),
+                    "--data-root", str(droot),
+                    "--registry", str(reg),
+                ])
+            self.assertEqual(rc, 143)
+            self.assertTrue((s1 / "SKILL.md").is_file())
+            self.assertTrue((s2 / "SKILL.md").is_file())
+            self.assertTrue((s3 / "SKILL.md").is_file())
+
+            # F1 companion markdown hash in plan_sha256 + F2 SIGTERM rollback inside restore
+            shutil.rmtree(s2)
+            s_comp = _write_skill(
+                home / ".claude" / "skills",
+                "comp-tool",
+                body="Main\n",
+                extra_docs={"reference/extra.md": "v1\n"},
+            )
+            audit.import_skill_to_pack(
+                s_comp, "user-a", apply=True, skip_scout=True, home_dir=home, data_root=droot, registry_path=reg
+            )
+            prev_comp = audit.apply_cleanup(
+                pack_id="user-a",
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            (s_comp / "reference" / "extra.md").write_text("v2\n", encoding="utf-8")
+            (droot / "packs" / "user-a" / "source" / "skills" / "comp-tool" / "reference--extra.md").write_text("v2\n", encoding="utf-8")
+            curr_plan = audit.apply_cleanup(
+                pack_id="user-a",
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertEqual(len(curr_plan["displaceable"]), len(prev_comp["displaceable"]))
+            self.assertNotEqual(curr_plan["plan_sha256"], prev_comp["plan_sha256"])
+            with self.assertRaisesRegex(ValueError, "changed since preview"):
+                audit.apply_cleanup(
+                    pack_id="user-a",
+                    apply=True,
+                    expected_plan_sha256=prev_comp["plan_sha256"],
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=stock_pfx,
+                )
+
+            applied = audit.apply_cleanup(
+                pack_id="user-a",
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertGreaterEqual(applied["displaced_count"], 2)
+
+            # F2a: force=True SIGTERM right after staging prev_backup preserves both staged original & backup
+            (s_comp / "SKILL.md").parent.mkdir(parents=True, exist_ok=True)
+            (s_comp / "SKILL.md").write_text("pre-existing blocker\n", encoding="utf-8")
+            stage_moves = 0
+
+            def sigterm_during_stage(src, dst):
+                nonlocal stage_moves
+                orig_move(src, dst)
+                stage_moves += 1
+                if stage_moves == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            with mock.patch("skillpack.audit.shutil.move", side_effect=sigterm_during_stage):
+                rc_f = audit.main(["restore", applied["manifest_path"], "--force", "--json"])
+            self.assertEqual(rc_f, 143)
+            self.assertEqual((s_comp / "SKILL.md").read_text(encoding="utf-8"), "pre-existing blocker\n")
+            shutil.rmtree(s_comp)
+
+            # F2b: normal restore SIGTERM on 2nd move rolls back 1st restored dir cleanly
+            rest_moves = 0
+
+            def move_on_second_sigterm(src, dst):
+                nonlocal rest_moves
+                orig_move(src, dst)
+                rest_moves += 1
+                if rest_moves == 2:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            with mock.patch("skillpack.audit.shutil.move", side_effect=move_on_second_sigterm):
+                rc_r = audit.main(["restore", applied["manifest_path"], "--json"])
+            self.assertEqual(rc_r, 143)
+            # Rolled back cleanly so a normal restore succeeds with zero destination conflict!
+            res_ok = audit.restore_cleanup(applied["manifest_path"])
+            self.assertEqual(res_ok["restored_count"], applied["displaced_count"])
+            self.assertTrue((s_comp / "reference" / "extra.md").is_file())
+
+    def test_round5_rollback_orphan_pack_and_import_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = self._setup_fake_home(root)
+            home, droot, reg, stock_pfx = ctx["home"], ctx["data_root"], ctx["registry_db"], ctx["stock_prefixes"]
+
+            # F16: --help exiting via SystemExit must leave process SIGTERM handler untouched.
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(SystemExit) as sys_exit_ctx:
+                audit.main(["--help"])
+            self.assertEqual(sys_exit_ctx.exception.code, 0)
+            self.assertIs(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+            # F11: Post-commit interruption before committed_registry=True must preserve registered pack_dir,
+            # both when _registry_pack_exists confirms registration and when lookup errors (fail-safe).
+            real_rebuild = audit._rebuild_user_pack
+
+            def rebuild_then_interrupt(*args, **kwargs):
+                res = real_rebuild(*args, **kwargs)
+                raise KeyboardInterrupt("post-commit sigterm")
+
+            with mock.patch("skillpack.audit._rebuild_user_pack", side_effect=rebuild_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    audit.init_user_pack("p-commit-keep", home_dir=home, data_root=droot, registry_path=reg)
+            p_keep_dir = droot / "packs" / "p-commit-keep"
+            self.assertTrue((p_keep_dir / "source" / "pack.json").is_file())
+            self.assertTrue(audit._registry_pack_exists(reg, "p-commit-keep"))
+            with self.assertRaises(FileExistsError):
+                audit.init_user_pack("p-commit-keep", home_dir=home, data_root=droot, registry_path=reg)
+
+            with mock.patch("skillpack.audit._rebuild_user_pack", side_effect=rebuild_then_interrupt):
+                with mock.patch("skillpack.audit._registry_pack_exists", side_effect=[False, False, sqlite3.Error("locked")]):
+                    with self.assertRaises(KeyboardInterrupt):
+                        audit.init_user_pack("p-lookup-err", home_dir=home, data_root=droot, registry_path=reg)
+            self.assertTrue((droot / "packs" / "p-lookup-err" / "source" / "pack.json").is_file())
+
+            # F13: Orphaned pack directory (not registered in registry.db, even with pack.json + rendered/) is ignored by cleanup(pack_id=None)
+            orphan_skill = _write_skill(root, "orphan-only", desc="Orphan skill.")
+            orphan_pack_skill = droot / "packs" / "orphan-pack" / "source" / "skills" / "orphan-only"
+            orphan_pack_skill.mkdir(parents=True)
+            (orphan_pack_skill / "SKILL.md").write_text((orphan_skill / "SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
+            (droot / "packs" / "orphan-pack" / "source" / "pack.json").write_text("{}\n", encoding="utf-8")
+            (droot / "packs" / "orphan-pack" / "rendered").mkdir(parents=True)
+            orphan_live = _write_skill(home / ".agents" / "skills", "orphan-only", desc="Orphan skill.")
+            orphan_plan = audit.plan_cleanup(
+                pack_id=None,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertEqual(orphan_plan["displaceable"], [])
+            shutil.rmtree(orphan_live)
+            shutil.rmtree(droot / "packs" / "orphan-pack")
+
+            # F14: Import source_sha256 detects companion non-markdown, companion symlink target, and SKILL.md edits after preview
+            s_imp = _write_skill(home / ".agents" / "skills", "digest-skill", desc="Digest check.")
+            helper = s_imp / "helper.sh"
+            helper.write_text("#!/bin/sh\necho one\n", encoding="utf-8")
+            sym_t1 = root / "sym-t1.txt"
+            sym_t2 = root / "sym-t2.txt"
+            sym_t1.write_text("one\n", encoding="utf-8")
+            sym_t2.write_text("two\n", encoding="utf-8")
+            sym_companion = s_imp / "linked-note.md"
+            sym_companion.symlink_to(sym_t1)
+
+            def assert_stale_apply(expected_sha: str) -> None:
+                with self.assertRaisesRegex(ValueError, "changed since preview"):
+                    audit.import_skill_to_pack(
+                        s_imp,
+                        "p-commit-keep",
+                        skip_scout=True,
+                        apply=True,
+                        expected_source_sha256=expected_sha,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=stock_pfx,
+                    )
+
+            prev = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertRegex(prev["source_sha256"], r"^[0-9a-f]{64}$")
+
+            helper.write_text("#!/bin/sh\necho two\n", encoding="utf-8")
+            assert_stale_apply(prev["source_sha256"])
+
+            prev_sym = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            sym_companion.unlink()
+            sym_companion.symlink_to(sym_t2)
+            assert_stale_apply(prev_sym["source_sha256"])
+
+            # Symlink named like an excluded dir (.trash) pointing to directories must detect target reassignment.
+            dir_t1 = root / "excl-dir-t1"
+            dir_t2 = root / "excl-dir-t2"
+            dir_t1.mkdir()
+            dir_t2.mkdir()
+            sym_excl_dir = s_imp / ".trash"
+            sym_excl_dir.symlink_to(dir_t1)
+            prev_excl_sym = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            sym_excl_dir.unlink()
+            sym_excl_dir.symlink_to(dir_t2)
+            assert_stale_apply(prev_excl_sym["source_sha256"])
+
+            # F18: Unregistering or repointing target pack in registry.db rejects import apply without recreating registration
+            audit.init_user_pack("p-reg-guard", home_dir=home, data_root=droot, registry_path=reg)
+            prev_reg_guard = audit.import_skill_to_pack(
+                s_imp,
+                "p-reg-guard",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            other_root = droot / "packs" / "other-rendered"
+            other_root.mkdir(parents=True)
+            with sqlite3.connect(reg) as rconn:
+                rconn.execute("UPDATE packs SET pack_root = ? WHERE id = ?", (str(other_root), "p-reg-guard"))
+                rconn.commit()
+            with self.assertRaisesRegex(ValueError, "missing, unregistered, or does not match registered pack_root"):
+                audit.import_skill_to_pack(
+                    s_imp,
+                    "p-reg-guard",
+                    skip_scout=True,
+                    apply=True,
+                    expected_source_sha256=prev_reg_guard["source_sha256"],
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=stock_pfx,
+                )
+            with sqlite3.connect(reg) as rconn:
+                rconn.execute("DELETE FROM packs WHERE id = ?", ("p-reg-guard",))
+                rconn.commit()
+            with self.assertRaisesRegex(ValueError, "missing, unregistered, or does not match registered pack_root"):
+                audit.import_skill_to_pack(
+                    s_imp,
+                    "p-reg-guard",
+                    skip_scout=True,
+                    apply=True,
+                    expected_source_sha256=prev_reg_guard["source_sha256"],
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=stock_pfx,
+                )
+            self.assertFalse(audit._registry_pack_exists(reg, "p-reg-guard"))
+            self.assertFalse((droot / "packs" / "p-reg-guard" / "source" / "skills" / "digest-skill").exists())
+
+            # F19: Deleting or repointing target pack DURING scout preflight must abort inside final write tx & roll back
+            audit.init_user_pack("p-toctou", home_dir=home, data_root=droot, registry_path=reg)
+
+            def repoint_during_scout(*_args, **_kwargs):
+                with sqlite3.connect(reg) as rconn:
+                    rconn.execute("UPDATE packs SET pack_root = ? WHERE id = ?", (str(other_root), "p-toctou"))
+                    rconn.commit()
+                return {"status": "skipped", "exit_code": 0, "summary": "skipped", "findings": False}
+
+            with mock.patch("skillpack.audit._run_scout_preflight", side_effect=repoint_during_scout):
+                with self.assertRaisesRegex(ValueError, "registration changed during import"):
+                    audit.import_skill_to_pack(
+                        s_imp,
+                        "p-toctou",
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=stock_pfx,
+                    )
+            self.assertEqual(
+                audit._load_registry_pack_roots(reg)[[p["id"] for p in audit._load_registry_pack_roots(reg)].index("p-toctou")]["pack_root"],
+                str(other_root.resolve()),
+            )
+            self.assertFalse((droot / "packs" / "p-toctou" / "source" / "skills" / "digest-skill").exists())
+
+            audit.init_user_pack("p-toctou-del", home_dir=home, data_root=droot, registry_path=reg)
+
+            def delete_during_scout(*_args, **_kwargs):
+                with sqlite3.connect(reg) as rconn:
+                    rconn.execute("DELETE FROM packs WHERE id = ?", ("p-toctou-del",))
+                    rconn.commit()
+                return {"status": "skipped", "exit_code": 0, "summary": "skipped", "findings": False}
+
+            with mock.patch("skillpack.audit._run_scout_preflight", side_effect=delete_during_scout):
+                with self.assertRaisesRegex(ValueError, "was removed from .* during import"):
+                    audit.import_skill_to_pack(
+                        s_imp,
+                        "p-toctou-del",
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=stock_pfx,
+                    )
+            self.assertFalse(audit._registry_pack_exists(reg, "p-toctou-del"))
+            self.assertFalse((droot / "packs" / "p-toctou-del" / "source" / "skills" / "digest-skill").exists())
+
+            # F19b: Repointing local_db during scout must reject BEFORE migrating foreign local_entries / local_fts
+            init_loc = audit.init_user_pack("p-toctou-loc", home_dir=home, data_root=droot, registry_path=reg)
+            canonical_loc = Path(init_loc["local_db"])
+            foreign_dir = root / "foreign-loc"
+            foreign_dir.mkdir(parents=True)
+            foreign_db = foreign_dir / "local.db"
+            shutil.copy2(canonical_loc, foreign_db)
+            with sqlite3.connect(foreign_db) as fconn:
+                fconn.execute(
+                    "INSERT INTO local_entries (id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active) "
+                    "VALUES ('foreign-secret-id', 'override', 'Foreign Secret', 'Foreign', 'Foreign body', '', '', '', '', '2026-12-17T00:00:00Z', '2026-12-17T00:00:00Z', 1)"
+                )
+                fconn.commit()
+
+            def repoint_local_during_scout(*_args, **_kwargs):
+                with sqlite3.connect(reg) as rconn:
+                    rconn.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(foreign_db), "p-toctou-loc"))
+                    rconn.commit()
+                return {"status": "skipped", "exit_code": 0, "summary": "skipped", "findings": False}
+
+            with mock.patch("skillpack.audit._run_scout_preflight", side_effect=repoint_local_during_scout):
+                with self.assertRaisesRegex(ValueError, "registration changed during import"):
+                    audit.import_skill_to_pack(
+                        s_imp,
+                        "p-toctou-loc",
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=stock_pfx,
+                    )
+            with sqlite3.connect(canonical_loc) as cconn:
+                self.assertEqual(cconn.execute("SELECT COUNT(*) FROM local_entries WHERE id = 'foreign-secret-id'").fetchone()[0], 0)
+                self.assertEqual(cconn.execute("SELECT COUNT(*) FROM local_fts WHERE local_fts MATCH 'Foreign'").fetchone()[0], 0)
+            self.assertEqual(
+                audit._load_registry_pack_roots(reg)[[p["id"] for p in audit._load_registry_pack_roots(reg)].index("p-toctou-loc")]["local_db"],
+                str(foreign_db),
+            )
+
+            # F20: _register_pack_locked rejects mismatched expected id or empty expected upstream_db / local_db
+            up_loc_info = audit.init_user_pack("p-f20", home_dir=home, data_root=droot, registry_path=reg)
+            p_f20_root = str((droot / "packs" / "p-f20" / "rendered").resolve())
+            for bad_expected in (
+                {"id": "other-id", "pack_root": p_f20_root, "upstream_db": up_loc_info["upstream_db"], "local_db": up_loc_info["local_db"]},
+                {"id": "p-f20", "pack_root": p_f20_root, "upstream_db": "", "local_db": up_loc_info["local_db"]},
+                {"id": "p-f20", "pack_root": p_f20_root, "upstream_db": up_loc_info["upstream_db"], "local_db": ""},
+            ):
+                with self.assertRaises(ValueError):
+                    audit._register_pack_locked(
+                        reg,
+                        "p-f20",
+                        "F20",
+                        "Desc",
+                        Path(up_loc_info["upstream_db"]),
+                        Path(up_loc_info["local_db"]),
+                        pack_root=p_f20_root,
+                        expected_existing_row=bad_expected,
+                    )
+
+            prev_md = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            (s_imp / "SKILL.md").write_text("---\nname: digest-skill\ndescription: Updated.\n---\n\n# Updated\n", encoding="utf-8")
+            assert_stale_apply(prev_md["source_sha256"])
+
+            prev2 = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=False,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            app_imp = audit.import_skill_to_pack(
+                s_imp,
+                "p-commit-keep",
+                skip_scout=True,
+                apply=True,
+                expected_source_sha256=prev2["source_sha256"],
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_pfx,
+            )
+            self.assertEqual(app_imp["source_sha256"], prev2["source_sha256"])
+
+            # F2: force=True restore where dest symlink already equals target must keep original dest and clean redundant backup if staging fails
+            sym_target = root / "sym-target-skill"
+            _write_skill(root, "sym-target-skill", desc="Symlink target.")
+            dest_sym = home / ".claude" / "skills" / "sym-match"
+            dest_sym.symlink_to(sym_target)
+            batch_dir = droot / "displaced" / "f2-sym-batch"
+            batch_dir.mkdir(parents=True)
+            sym_manifest = batch_dir / "manifest.json"
+            sym_manifest.write_text(json.dumps({
+                "status": "committed",
+                "records": [{
+                    "entry_path": str(dest_sym),
+                    "kind": "symlink",
+                    "symlink_target": str(sym_target),
+                    "backup_rel": "",
+                }],
+            }), encoding="utf-8")
+            with mock.patch("skillpack.audit.os.symlink", side_effect=OSError("simulated symlink staging failure")):
+                with self.assertRaises(OSError):
+                    audit.restore_cleanup(sym_manifest, force=True)
+            self.assertTrue(dest_sym.is_symlink())
+            self.assertEqual(os.readlink(dest_sym), str(sym_target))
+            self.assertFalse(list(batch_dir.glob(".restore-stage-*")))
+
+            orig_unlink = Path.unlink
+
+            def fail_unlink_dest(self_path, missing_ok=False):
+                if self_path == dest_sym:
+                    raise OSError("simulated unlink failure")
+                return orig_unlink(self_path, missing_ok=missing_ok)
+
+            with mock.patch.object(Path, "unlink", fail_unlink_dest):
+                with self.assertRaises(OSError):
+                    audit.restore_cleanup(sym_manifest, force=True)
+            self.assertTrue(dest_sym.is_symlink())
+            self.assertEqual(os.readlink(dest_sym), str(sym_target))
+            self.assertFalse(list(batch_dir.glob(".restore-stage-*")))
 
 
 if __name__ == "__main__":

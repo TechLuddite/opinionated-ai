@@ -38,3 +38,8 @@ install(TARGETS opinionated RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/opinionated.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/opinionated.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/opinionated)
+install(DIRECTORY ../skillpack/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/opinionated/skillpack
+  FILES_MATCHING
+  PATTERN "*.py"
+  PATTERN "__pycache__" EXCLUDE)
