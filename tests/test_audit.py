@@ -856,6 +856,63 @@ class AuditWorkflowTests(unittest.TestCase):
             shutil.rmtree(real_tree)
             shutil.rmtree(dd_app["batch_dir"])
 
+            # F10d: directory consumed by .. in symlink chain (S/pool used before ..) is tracked in deps
+            skills_root = home / ".agents" / "skills"
+            s_pool = _write_skill(skills_root, "pool", desc="Consumable pool skill.")
+            s_other_target = skills_root / "other" / "target"
+            s_other_target.mkdir(parents=True)
+            s_other_inner = _write_skill(skills_root / "other" / "pool", "d10-inner", desc="Deep inner.")
+            s_outer = skills_root / "d10-outer"
+            s_outer.symlink_to("pool/../other/target")
+            bridge_d = home / "bridge-d10"
+            bridge_d.symlink_to(".agents/skills/d10-outer/../pool")
+
+            audit.init_user_pack("p-d10", home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(s_pool, "p-d10", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(s_other_inner, "p-d10", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            d10_app = audit.apply_cleanup(
+                pack_id="p-d10",
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                extra_roots=(bridge_d,),
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            self.assertEqual(d10_app["displaced_count"], 1)
+            self.assertTrue(any("overlaps" in s["reason"] for s in d10_app["skipped"]))
+            d10_rest = audit.restore_cleanup(d10_app["manifest_path"])
+            self.assertEqual(d10_rest["restored_count"], 1)
+            bridge_d.unlink()
+            s_outer.unlink()
+            shutil.rmtree(s_pool)
+            shutil.rmtree(skills_root / "other")
+            shutil.rmtree(d10_app["batch_dir"])
+
+            # F10e: manifest overlap under a symlinked parent root rejects BOTH record orders cleanly
+            e_home = root / "f10e-home"
+            e_actual = root / "f10e-actual"
+            e_actual.mkdir(parents=True)
+            (e_home / ".agents").mkdir(parents=True)
+            (e_home / ".agents" / "skills").symlink_to(e_actual)
+            e_bridge = e_home / "bridge"
+            e_bridge.symlink_to(".agents/skills/dotdot-outer/../pool")
+            e_batch = root / "f10e-batch"
+            e_batch.mkdir()
+            (e_batch / "000-dir").mkdir()
+            rec_dir = {"entry_path": str(e_bridge / "inner"), "kind": "directory", "backup_rel": "000-dir"}
+            rec_sym = {
+                "entry_path": str(e_home / ".agents" / "skills" / "dotdot-outer"),
+                "kind": "symlink",
+                "symlink_target": str(root / "some-target"),
+                "backup_rel": "",
+            }
+            for order_name, ordered in (("dir-first", [rec_dir, rec_sym]), ("sym-first", [rec_sym, rec_dir])):
+                mp = e_batch / f"manifest-{order_name}.json"
+                mp.write_text(json.dumps({"status": "committed", "records": ordered}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    audit.restore_cleanup(mp)
+
             # F10: relative home_dir normalizes manifest entry_path to abs and restores from a different cwd
             other_cwd = root / "other-cwd"
             other_cwd.mkdir()

@@ -1930,6 +1930,9 @@ def _entry_overlap_spec(
         if not seg or seg == ".":
             continue
         if seg == "..":
+            if cur != Path(os.sep) and cur not in seen_deps:
+                seen_deps.add(cur)
+                deps.append(cur)
             if cur.parent != cur:
                 cur = cur.parent
             continue
@@ -2287,13 +2290,25 @@ def restore_cleanup(
         raise ValueError(f"invalid manifest records in {mpath}")
 
     # Preflight every record before mutating any destination path, rejecting conflicts/duplicates.
-    virtual_symlinks: dict[Path, str] = {}
+    sym_records: list[tuple[str, str]] = []
     for rec in records:
         if isinstance(rec, dict) and rec.get("kind") == "symlink":
             ep = rec.get("entry_path")
             st = rec.get("symlink_target")
             if isinstance(ep, str) and ep and os.path.isabs(ep) and isinstance(st, str) and st:
-                virtual_symlinks.setdefault(Path(os.path.normpath(ep)), st)
+                sym_records.append((ep, st))
+
+    virtual_symlinks: dict[Path, str] = {}
+    for _ in range(max(1, len(sym_records) + 1)):
+        changed = False
+        for ep, st in sym_records:
+            sym_targets, _ = _entry_overlap_spec(ep, virtual_symlinks=virtual_symlinks)
+            for tp in sym_targets:
+                if tp not in virtual_symlinks:
+                    virtual_symlinks[tp] = st
+                    changed = True
+        if not changed:
+            break
 
     validated_entries: list[tuple[dict, Path]] = []
     seen_specs: list[tuple[list[Path], list[Path]]] = []
