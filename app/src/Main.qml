@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Templates as T
 
 ApplicationWindow {
     id: win
@@ -217,8 +218,9 @@ ApplicationWindow {
         }
     }
 
-    component UiField: TextField {
+    component UiField: T.TextField {
         id: fieldCtrl
+        implicitWidth: Math.max(120, contentWidth + leftPadding + rightPadding)
         implicitHeight: Math.max(28, Math.round(26 * theme.textScale))
         topPadding: 4
         bottomPadding: 4
@@ -232,36 +234,69 @@ ApplicationWindow {
         selectByMouse: true
         font.family: theme.fontFamily
         font.pixelSize: win.px(11)
-        color: theme.foreground
-        placeholderTextColor: win.mutedColor
+        color: fieldCtrl.enabled ? theme.foreground : win.mutedColor
+        selectionColor: theme.accent
+        selectedTextColor: theme.accentForeground
+        placeholderTextColor: fieldCtrl.enabled
+            ? win.mutedColor
+            : Qt.rgba(win.mutedColor.r, win.mutedColor.g, win.mutedColor.b, 0.55)
+        opacity: fieldCtrl.enabled ? 1.0 : 0.72
         background: Rectangle {
             radius: Math.min(5, theme.radius)
-            color: fieldCtrl.readOnly
-                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04)
-                : win.surfaceColor
-            border.width: (!fieldCtrl.readOnly && fieldCtrl.activeFocus) ? 2 : 1
-            border.color: (!fieldCtrl.readOnly && fieldCtrl.activeFocus) ? theme.accent : win.subtleBorder
+            color: !fieldCtrl.enabled
+                ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.02)
+                : (fieldCtrl.readOnly
+                    ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.05)
+                    : win.surfaceColor)
+            border.width: (fieldCtrl.enabled && fieldCtrl.activeFocus) ? 2 : 1
+            border.color: (fieldCtrl.enabled && fieldCtrl.activeFocus) ? theme.accent : win.subtleBorder
+        }
+
+        Text {
+            x: fieldCtrl.leftPadding
+            y: fieldCtrl.topPadding
+            width: Math.max(0, fieldCtrl.width - fieldCtrl.leftPadding - fieldCtrl.rightPadding)
+            height: Math.max(0, fieldCtrl.height - fieldCtrl.topPadding - fieldCtrl.bottomPadding)
+            text: fieldCtrl.placeholderText
+            font: fieldCtrl.font
+            color: fieldCtrl.placeholderTextColor
+            horizontalAlignment: fieldCtrl.effectiveHorizontalAlignment
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+            visible: !fieldCtrl.length && !fieldCtrl.preeditText && fieldCtrl.placeholderText.length > 0
         }
     }
 
     component UiCombo: ComboBox {
         id: comboCtrl
         implicitHeight: Math.max(28, Math.round(26 * theme.textScale))
+        padding: 4
         topPadding: 3
         bottomPadding: 3
-        leftPadding: 10
-        rightPadding: 28
+        leftPadding: 10 + (!comboCtrl.mirrored || !comboCtrl.indicator || !comboCtrl.indicator.visible ? 0 : comboCtrl.indicator.width + 4)
+        rightPadding: 10 + (comboCtrl.mirrored || !comboCtrl.indicator || !comboCtrl.indicator.visible ? 0 : comboCtrl.indicator.width + 4)
         topInset: 0
         bottomInset: 0
         leftInset: 0
         rightInset: 0
         font.family: theme.fontFamily
         font.pixelSize: win.px(11)
+        opacity: comboCtrl.enabled ? 1.0 : 0.72
+        contentItem: Text {
+            text: comboCtrl.displayText
+            font: comboCtrl.font
+            color: comboCtrl.enabled ? theme.foreground : win.mutedColor
+            verticalAlignment: Text.AlignVCenter
+            horizontalAlignment: comboCtrl.mirrored ? Text.AlignRight : Text.AlignLeft
+            elide: Text.ElideRight
+        }
         background: Rectangle {
             radius: Math.min(5, theme.radius)
-            color: win.surfaceColor
-            border.width: comboCtrl.activeFocus ? 2 : 1
-            border.color: comboCtrl.activeFocus ? theme.accent : win.subtleBorder
+            color: comboCtrl.enabled
+                ? win.surfaceColor
+                : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.02)
+            border.width: (comboCtrl.enabled && comboCtrl.activeFocus) ? 2 : 1
+            border.color: (comboCtrl.enabled && comboCtrl.activeFocus) ? theme.accent : win.subtleBorder
         }
     }
 
@@ -1765,7 +1800,7 @@ ApplicationWindow {
                                             UiCombo {
                                                 id: localKindBox
                                                 objectName: "localKindBox"
-                                                Layout.preferredWidth: 140
+                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale))
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: ["override", "logbook", "device", "env"]
                                                 currentIndex: Math.max(0, model.indexOf(win.editKind))
@@ -1816,7 +1851,7 @@ ApplicationWindow {
                                             }
 
                                             UiCombo {
-                                                Layout.preferredWidth: 140
+                                                Layout.preferredWidth: Math.max(150, Math.round(145 * theme.textScale))
                                                 Layout.alignment: Qt.AlignVCenter
                                                 model: [
                                                     { key: "", label: qsTr("Link: none") },
