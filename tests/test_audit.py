@@ -1,19 +1,23 @@
 """Unit and CLI tests for skillpack.audit (4-tier audit, observed mirror, drift diff, import, cleanup)."""
 
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from skillpack import audit  # noqa: E402
+from skillpack import audit, engine  # noqa: E402
+from plugin.backend import status as plugin_status  # noqa: E402
 
 
 def _write_skill(
@@ -534,6 +538,318 @@ class AuditWorkflowTests(unittest.TestCase):
                 text=True,
             ))
             self.assertTrue(diff_out["has_snapshot"])
+
+    def test_f1_f10_cleanup_rollback_and_manifest_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = self._setup_fake_home(root)
+            home, droot, reg = ctx["home"], ctx["data_root"], ctx["registry_db"]
+
+            audit.init_user_pack("p1", home_dir=home, data_root=droot, registry_path=reg)
+            _write_skill(home / ".agents" / "skills", "skill-two", desc="Second skill.")
+            audit.import_skill_to_pack(ctx["user_skill"], "p1", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(home / ".agents" / "skills" / "skill-two", "p1", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+
+            real_move = shutil.move
+            calls = {"n": 0}
+
+            def flaky_move(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("injected disk full")
+                return real_move(src, dst)
+
+            with mock.patch("skillpack.audit.shutil.move", side_effect=flaky_move):
+                with self.assertRaises(OSError):
+                    audit.apply_cleanup(
+                        pack_id="p1",
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=ctx["stock_prefixes"],
+                    )
+            # F1: first entry rolled back and staging batch_dir removed
+            self.assertTrue(ctx["user_skill"].exists())
+            self.assertTrue((home / ".agents" / "skills" / "skill-two").exists())
+            displaced_root = droot / "displaced"
+            batches = list(displaced_root.iterdir()) if displaced_root.exists() else []
+            self.assertEqual(batches, [])
+
+            # F10: relative home_dir normalizes manifest entry_path to abs and restores from another cwd
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                cleaned = audit.apply_cleanup(
+                    pack_id="p1",
+                    apply=True,
+                    home_dir=Path("home"),
+                    data_root=Path("home/.local/share/opinionated"),
+                    registry_path=Path("home/.local/share/opinionated/registry.db"),
+                    os_stock_prefixes=ctx["stock_prefixes"],
+                )
+            finally:
+                os.chdir(old_cwd)
+            mpath = Path(cleaned["manifest_path"])
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(mdata["status"], "committed")
+            self.assertTrue(all(os.path.isabs(r["entry_path"]) for r in mdata["records"]))
+
+            # Restore from root rather than home succeeds
+            os.chdir(td)
+            try:
+                restored = audit.restore_cleanup(mpath)
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(restored["restored_count"], 2)
+            self.assertTrue(ctx["user_skill"].exists())
+
+            # Tampered relative entry_path in manifest must be rejected before mutating anything
+            mdata["records"][0]["entry_path"] = "relative/escape"
+            bad_m = root / "bad-manifest.json"
+            bad_m.write_text(json.dumps(mdata), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit.restore_cleanup(bad_m)
+
+    def test_f2_f3_reimport_backup_isolation_and_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = self._setup_fake_home(root)
+            home, droot, reg = ctx["home"], ctx["data_root"], ctx["registry_db"]
+
+            audit.init_user_pack("p2", home_dir=home, data_root=droot, registry_path=reg)
+            first = audit.import_skill_to_pack(
+                ctx["user_skill"],
+                "p2",
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+            )
+            self.assertEqual(first["file_count"], 2)
+
+            # Mutate skill then re-import with failing _rebuild_user_pack -> rollback
+            (ctx["user_skill"] / "SKILL.md").write_text("---\nname: custom-scout\ndescription: v2.\n---\n\n# V2\n", encoding="utf-8")
+            with mock.patch("skillpack.audit._rebuild_user_pack", side_effect=RuntimeError("rebuild boom")):
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "p2",
+                        skip_scout=True,
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                    )
+            orig_skill_md = (droot / "packs" / "p2" / "source" / "skills" / "custom-scout" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertNotIn("# V2", orig_skill_md)
+
+            # Succeeding reimport cleans up staging and does not duplicate skills inside upstream.db
+            reimp = audit.import_skill_to_pack(
+                ctx["user_skill"],
+                "p2",
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+            )
+            with sqlite3.connect(reimp["upstream_db"]) as uc:
+                slugs = [r[0] for r in uc.execute("SELECT name FROM skills").fetchall()]
+            self.assertEqual(slugs, ["custom-scout"])
+
+    def test_f4_f5_xdg_defaults_local_db_and_status_health(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = self._setup_fake_home(root)
+            home = ctx["home"]
+            xdg = home / ".xdg-data"
+            reg = root / "custom-reg" / "reg.db"
+            env_patch = {
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(xdg),
+                "OPINIONATED_REGISTRY_DB": str(reg),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # F5: default home_dir=None, data_root=None, registry_path=None honors env
+                sync = audit.sync_observed_pack(apply=True, os_stock_prefixes=ctx["stock_prefixes"])
+                self.assertEqual(Path(sync["registry_db"]), reg)
+                self.assertEqual(
+                    Path(sync["local_db"]),
+                    xdg / "opinionated" / "packs" / audit.OBSERVED_PACK_ID / "local" / "local.db",
+                )
+                # F14: build_summary sha256 matches finalized upstream.db
+                disk_sha = hashlib.sha256(Path(sync["upstream_db"]).read_bytes()).hexdigest()
+                self.assertEqual(sync["build_summary"]["sha256"], disk_sha)
+
+                # F4: user pack created with omitted data_root writes local.db to $XDG_DATA_HOME/<pack_id>/local.db
+                upack = audit.init_user_pack("xdg-pack")
+                self.assertEqual(Path(upack["local_db"]), xdg / "xdg-pack" / "local.db")
+                audit.import_skill_to_pack(ctx["user_skill"], "xdg-pack", skip_scout=True, apply=True)
+
+                # CLI override add writes into the exact same local.db registered in registry.db
+                cli_out = subprocess.check_output(
+                    [
+                        upack["cli_path"],
+                        "override",
+                        "add",
+                        "--title",
+                        "My override",
+                        "--supersedes",
+                        "skill:custom-scout",
+                        "--source-slug",
+                        "skill:custom-scout",
+                        "--relation",
+                        "override",
+                        "--body",
+                        "Override line",
+                    ],
+                    env={**os.environ, **env_patch},
+                    text=True,
+                )
+                self.assertTrue(cli_out.strip())
+                with sqlite3.connect(upack["local_db"]) as lc:
+                    rows = lc.execute("SELECT source_slug FROM local_entries WHERE active = 1").fetchall()
+                self.assertEqual([r[0] for r in rows], ["skill:custom-scout"])
+
+                # Uninstalled user pack without ~/.local/bin wrapper reports incomplete-install in status.py
+                st = plugin_status.collect_all(check_upstream=False)
+                by_id = {p["id"]: p for p in st["packs"]}
+                self.assertEqual(by_id["xdg-pack"]["health"], "incomplete-install")
+
+    def test_f6_f7_f8_f9_f11_f12_f13_security_and_diff_regressions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = self._setup_fake_home(root)
+            home, droot, reg = ctx["home"], ctx["data_root"], ctx["registry_db"]
+
+            # F6: direct paths under OS-stock, managed-opinionated, vendor-builtin cannot be imported without include_os_stock
+            audit.init_user_pack("p-sec", home_dir=home, data_root=droot, registry_path=reg)
+            with self.assertRaises(ValueError):
+                audit.import_skill_to_pack(
+                    ctx["stock_skill"],
+                    "p-sec",
+                    include_os_stock=False,
+                    skip_scout=True,
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=ctx["stock_prefixes"],
+                )
+            with self.assertRaises(ValueError):
+                audit.import_skill_to_pack(
+                    home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "run_workflow",
+                    "p-sec",
+                    skip_scout=True,
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=ctx["stock_prefixes"],
+                )
+
+            # F7: unimported .sh blocks cleanup, and modified companion .md blocks cleanup
+            audit.import_skill_to_pack(
+                ctx["user_skill"],
+                "p-sec",
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+            )
+            script = ctx["user_skill"] / "helper.sh"
+            script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            p1 = audit.plan_cleanup(pack_id="p-sec", home_dir=home, data_root=droot, registry_path=reg, os_stock_prefixes=ctx["stock_prefixes"])
+            self.assertEqual(p1["displaceable"], [])
+            self.assertTrue(any(s["name"] == "custom-scout" and "non-markdown" in s["reason"] for s in p1["skipped"]))
+            script.unlink()
+            (ctx["user_skill"] / "reference" / "checks.md").write_text("# Checks\n\nModified!\n", encoding="utf-8")
+            p2 = audit.plan_cleanup(pack_id="p-sec", home_dir=home, data_root=droot, registry_path=reg, os_stock_prefixes=ctx["stock_prefixes"])
+            self.assertEqual(p2["displaceable"], [])
+            self.assertTrue(any(s["name"] == "custom-scout" for s in p2["skipped"]))
+
+            # F8: oversized SKILL.md is placed in broken_symlinks with warning and excluded from skills
+            big_dir = _write_skill(home / ".agents" / "skills", "huge-skill", desc="Too large.")
+            (big_dir / "SKILL.md").write_bytes(b"---\nname: huge-skill\ndescription: x\n---\n\n" + b"a" * (audit.MAX_SKILL_FILE_BYTES + 16))
+            rep_big = audit.scan_installed_skills(home_dir=home, data_root=droot, registry_path=reg, os_stock_prefixes=ctx["stock_prefixes"])
+            self.assertNotIn("huge-skill", {s["name"] for s in rep_big["skills"]})
+            huge = next(b for b in rep_big["broken_symlinks"] if b["name"] == "huge-skill")
+            self.assertTrue(any("oversized" in w for w in huge["warnings"]))
+            shutil.rmtree(big_dir)
+
+            # F9: symlinked local_dir rejected safely
+            sym_local = root / "sym-local"
+            sym_local.symlink_to(root / "managed-pack")
+            with self.assertRaises((OSError, ValueError)):
+                audit._ensure_local_db_initialized(
+                    droot / "observed.db",
+                    sym_local,
+                    reg,
+                    {"pack_id": "x", "upstream_version": "1", "upstream_schema_version": 1, "local_dir_name": "x"},
+                )
+            sym_reg_dir = root / "sym-reg"
+            sym_reg_dir.symlink_to(root / "managed-pack")
+            with self.assertRaises((OSError, ValueError)):
+                audit._register_headless_pack(
+                    sym_reg_dir / "registry.db",
+                    "x",
+                    "X",
+                    "Desc",
+                    droot / "observed.db",
+                    root / "local.db",
+                )
+            wal_reg_dir = root / "wal-reg"
+            wal_reg_dir.mkdir(mode=0o700)
+            (wal_reg_dir / "registry.db-wal").symlink_to("/etc/passwd")
+            with self.assertRaises((OSError, ValueError)):
+                audit._register_headless_pack(
+                    wal_reg_dir / "registry.db",
+                    "x",
+                    "X",
+                    "Desc",
+                    droot / "observed.db",
+                    root / "local.db",
+                )
+
+            # F11 + F12 + F13: slug stability + no-newline diff + empty companion file + #section override match
+            s_a = _write_skill(home / ".claude" / "skills", "foo-bar", body="no newline")
+            s_b = _write_skill(home / ".gemini" / "config" / "skills", "foo_bar", body="other")
+            s1 = audit.sync_observed_pack(home_dir=home, data_root=droot, registry_path=reg, apply=True, os_stock_prefixes=ctx["stock_prefixes"])
+            manifest_p = Path(s1["manifest_path"])
+            m1 = json.loads(manifest_p.read_text(encoding="utf-8"))
+            b_slug_1 = next(sk["slug"] for sk in m1["skills"] if sk["name"] == "foo_bar")
+
+            # Add #section override targeting b_slug_1, remove foo-bar, change foo_bar + add empty companion file
+            obs_local = Path(s1["local_db"])
+            with sqlite3.connect(obs_local) as lc:
+                lc.execute(
+                    "INSERT INTO local_entries (id, kind, title, body, tags, source_slug, relation, active, created_at, updated_at) "
+                    "VALUES (?, 'override', 'Section fix', 'Fix body', '[]', ?, 'override', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    ("ov-sec-1", f"skill:{b_slug_1}#notes"),
+                )
+            shutil.rmtree(s_a)
+            (s_b / "SKILL.md").write_text("---\nname: foo_bar\ndescription: Skill summary.\n---\n\nnew body", encoding="utf-8")
+            (s_b / "empty.md").write_text("", encoding="utf-8")
+
+            diff_res = audit.diff_observed_pack(home_dir=home, data_root=droot, registry_path=reg, os_stock_prefixes=ctx["stock_prefixes"])
+            mod = next(c for c in diff_res["modified"] if c["slug"] == b_slug_1)
+            # F11: #section override triggers review alert
+            self.assertEqual(mod["active_override_ids"], ["ov-sec-1"])
+            self.assertTrue(mod["override_review_needed"])
+            self.assertEqual(diff_res["override_review_needed_count"], 1)
+            # F12: empty added companion file appears in file_diffs, and no-newline diff stays on separate lines
+            added_empty = next(fd for fd in mod["file_diffs"] if fd["file"] == "empty.md")
+            self.assertEqual(added_empty["status"], "added")
+            skill_diff = next(fd for fd in mod["file_diffs"] if fd["file"] == "SKILL.md")["unified_diff"]
+            self.assertNotIn("-other+new body", skill_diff)
+            self.assertIn("-other\n+new body", skill_diff)
+
+            # F13: second sync keeps b_slug_1 identical after foo-bar removal
+            audit.sync_observed_pack(home_dir=home, data_root=droot, registry_path=reg, apply=True, os_stock_prefixes=ctx["stock_prefixes"])
+            m2 = json.loads(manifest_p.read_text(encoding="utf-8"))
+            b_slug_2 = next(sk["slug"] for sk in m2["skills"] if sk["name"] == "foo_bar")
+            self.assertEqual(b_slug_1, b_slug_2)
 
 
 if __name__ == "__main__":

@@ -96,20 +96,62 @@ def _validate_no_nul(value: str, label: str = "path") -> None:
         raise ValueError(f"{label} contains NUL byte")
 
 
+def _abs_no_deref(path: Path | str) -> Path:
+    """Return absolute path without resolving a final symlink component."""
+    raw = str(path)
+    _validate_no_nul(raw)
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
 def default_data_root(home_dir: Path | None = None) -> Path:
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
     if xdg and home_dir is None:
-        return Path(os.path.abspath(os.path.expanduser(xdg))) / "opinionated"
-    base_home = Path(home_dir) if home_dir is not None else Path.home()
+        return _abs_no_deref(xdg) / "opinionated"
+    base_home = _abs_no_deref(home_dir) if home_dir is not None else Path.home()
     return base_home / ".local" / "share" / "opinionated"
 
 
 def default_registry_path(data_root: Path | None = None, home_dir: Path | None = None) -> Path:
     env_reg = os.environ.get("OPINIONATED_REGISTRY_DB", "").strip()
     if env_reg and data_root is None and home_dir is None:
-        return Path(os.path.abspath(os.path.expanduser(env_reg)))
-    root = Path(data_root) if data_root is not None else default_data_root(home_dir=home_dir)
+        return _abs_no_deref(env_reg)
+    root = _abs_no_deref(data_root) if data_root is not None else default_data_root(home_dir=home_dir)
     return root / "registry.db"
+
+
+def _resolve_env_paths(
+    home_dir: Path | None = None,
+    data_root: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    """Resolve home, data_root, and registry_path respecting XDG_DATA_HOME and OPINIONATED_REGISTRY_DB."""
+    home = _abs_no_deref(home_dir) if home_dir is not None else Path.home()
+    if data_root is not None:
+        droot = _abs_no_deref(data_root)
+    elif home_dir is not None:
+        droot = home / ".local" / "share" / "opinionated"
+    else:
+        droot = default_data_root(home_dir=None)
+
+    if registry_path is not None:
+        reg = _abs_no_deref(registry_path)
+    elif data_root is not None or home_dir is not None:
+        reg = droot / "registry.db"
+    else:
+        reg = default_registry_path(data_root=None, home_dir=None)
+    return home, droot, reg
+
+
+def _user_pack_local_dir(home_dir: Path, data_root: Path, pack_id: str, explicit_data_root: bool) -> Path:
+    """Match engine.local_dir_path() ($XDG_DATA_HOME/<pack_id> or ~/.local/share/<pack_id>) when possible."""
+    if not explicit_data_root:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg:
+            return _abs_no_deref(xdg) / pack_id
+        return home_dir / ".local" / "share" / pack_id
+    if data_root.name == "opinionated":
+        return data_root.parent / pack_id
+    return data_root / "packs" / pack_id / "local"
 
 
 def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -153,11 +195,11 @@ def _default_skill_roots(
         {"tool": "antigravity-builtin", "tier_hint": TIER_VENDOR, "path": home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "recursive": True, "skip": {".trash"}},
     ]
     if project_dir is not None:
-        proj = Path(project_dir)
+        proj = _abs_no_deref(project_dir)
         roots.append({"tool": "project-agents", "tier_hint": TIER_USER, "path": proj / ".agents" / "skills", "recursive": False, "skip": {".trash"}})
         roots.append({"tool": "project-claude", "tier_hint": TIER_USER, "path": proj / ".claude" / "skills", "recursive": False, "skip": {".trash", "synced"}})
     for idx, er in enumerate(extra_roots):
-        roots.append({"tool": f"extra-{idx}" if idx else "extra", "tier_hint": TIER_USER, "path": Path(er), "recursive": False, "skip": {".trash"}})
+        roots.append({"tool": f"extra-{idx}" if idx else "extra", "tier_hint": TIER_USER, "path": _abs_no_deref(er), "recursive": False, "skip": {".trash"}})
     return roots
 
 
@@ -216,14 +258,18 @@ def _read_safe_md_tree(
     skill_dir: Path,
     *,
     root_boundary: Path | None = None,
-) -> tuple[dict[str, str], dict[str, str], list[str]]:
-    """Read verified regular .md files inside skill_dir (refusing nested symlinks/escapes)."""
+) -> tuple[dict[str, str], dict[str, str], list[str], list[str]]:
+    """Read verified regular .md files inside skill_dir (refusing nested symlinks/escapes/oversized files).
+
+    Returns (docs_by_flat_name, md_hashes_by_rel_path, warnings, non_md_rel_paths).
+    """
     resolved_dir = skill_dir.resolve()
     boundary = root_boundary.resolve() if root_boundary is not None else resolved_dir
     if not resolved_dir.is_relative_to(boundary):
         raise ValueError(f"skill directory escapes root boundary: {skill_dir}")
 
     raw_entries: list[tuple[Path, str, bytes]] = []
+    non_md_paths: list[str] = []
     warnings: list[str] = []
 
     for cur_root, dirs, files in os.walk(resolved_dir, topdown=True, followlinks=False):
@@ -243,16 +289,18 @@ def _read_safe_md_tree(
         dirs[:] = kept_dirs
 
         for fn in sorted(files):
-            if not fn.endswith(".md"):
-                continue
             fpath = cur_path / fn
+            rel = fpath.relative_to(resolved_dir).as_posix()
             if fpath.is_symlink():
-                warnings.append(f"skipped symlink markdown file {fpath}")
+                warnings.append(f"skipped symlink file {fpath}")
                 continue
             if not fpath.is_file():
                 continue
             if not fpath.resolve().is_relative_to(resolved_dir):
                 warnings.append(f"skipped escaping file {fpath}")
+                continue
+            if not fn.endswith(".md"):
+                non_md_paths.append(rel)
                 continue
             st = fpath.stat()
             if st.st_size > MAX_SKILL_FILE_BYTES:
@@ -260,11 +308,10 @@ def _read_safe_md_tree(
                 continue
             raw = fpath.read_bytes()
             try:
-                text = raw.decode("utf-8")
+                raw.decode("utf-8")
             except UnicodeDecodeError:
                 warnings.append(f"skipped non-UTF-8 file {fpath}")
                 continue
-            rel = fpath.relative_to(resolved_dir).as_posix()
             raw_entries.append((fpath, rel, raw))
 
     docs: dict[str, str] = {}
@@ -280,7 +327,6 @@ def _read_safe_md_tree(
         stem = candidate[:-3] if candidate.endswith(".md") else candidate
         return f"{stem}-{digest[:6]}.md"
 
-    # Put root SKILL.md first if present.
     raw_entries.sort(key=lambda item: (0 if item[1] == "SKILL.md" else 1, item[1]))
     for _fpath, rel, raw in raw_entries:
         digest = _sha256_bytes(raw)
@@ -289,7 +335,7 @@ def _read_safe_md_tree(
         docs[flat] = raw.decode("utf-8")
         hashes[rel] = digest
 
-    return docs, hashes, warnings
+    return docs, hashes, warnings, non_md_paths
 
 
 def _find_skill_dirs_under(
@@ -350,37 +396,51 @@ def _classify_entry(
     tier_hint: str,
     pack_roots: list[dict],
     os_stock_prefixes: tuple[str, ...],
+    *,
+    home_dir: Path | None = None,
 ) -> tuple[str, str, Path | None, str]:
-    """Return (tier, managed_pack_id, resolved_target_or_none, target_str)."""
+    """Classify a skill entry consistently for both symlinks and direct paths."""
+    raw_target = ""
     if is_sym:
         try:
             raw_target = os.readlink(entry_path)
         except OSError:
             raw_target = ""
-        try:
-            resolved = entry_path.resolve(strict=True)
-        except OSError:
-            return TIER_BROKEN, "", None, raw_target
-        if not resolved.is_dir() or not (resolved / "SKILL.md").exists():
-            return TIER_BROKEN, "", None, raw_target
-        res_str = str(resolved)
-        for pr in pack_roots:
-            proot = pr["pack_root"]
-            if proot and (res_str == proot or res_str.startswith(proot + "/")):
-                return TIER_MANAGED, pr["id"], resolved, raw_target
-        for prefix in os_stock_prefixes:
-            norm_pref = os.path.abspath(prefix)
-            if res_str == norm_pref or res_str.startswith(norm_pref + "/"):
-                return TIER_OS_STOCK, "", resolved, raw_target
-        return tier_hint, "", resolved, raw_target
 
-    if not (entry_path / "SKILL.md").exists():
-        return TIER_BROKEN, "", None, ""
     try:
         resolved = entry_path.resolve(strict=True)
     except OSError:
-        return TIER_BROKEN, "", None, ""
-    return tier_hint, "", resolved, ""
+        return TIER_BROKEN, "", None, raw_target
+
+    skill_md_cand = resolved / "SKILL.md"
+    if not resolved.is_dir() or skill_md_cand.is_symlink() or not skill_md_cand.is_file():
+        return TIER_BROKEN, "", None, raw_target
+
+    res_path = Path(resolved)
+    for pr in pack_roots:
+        proot = pr["pack_root"]
+        if proot:
+            proot_path = Path(proot)
+            if res_path == proot_path or res_path.is_relative_to(proot_path):
+                return TIER_MANAGED, pr["id"], resolved, raw_target
+
+    for prefix in os_stock_prefixes:
+        norm_pref = Path(os.path.abspath(prefix))
+        if res_path == norm_pref or res_path.is_relative_to(norm_pref):
+            return TIER_OS_STOCK, "", resolved, raw_target
+
+    if home_dir is not None:
+        for rspec in _default_skill_roots(home_dir):
+            if rspec["tier_hint"] in {TIER_VENDOR, TIER_PLUGIN}:
+                rroot = Path(rspec["path"])
+                try:
+                    rroot_res = rroot.resolve(strict=True) if rroot.exists() else rroot
+                except OSError:
+                    rroot_res = rroot
+                if res_path == rroot_res or res_path.is_relative_to(rroot_res):
+                    return rspec["tier_hint"], "", resolved, raw_target
+
+    return tier_hint, "", resolved, raw_target
 
 
 def scan_installed_skills(
@@ -393,9 +453,7 @@ def scan_installed_skills(
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
     """Scan agent skill directories across all 4 tiers without mutating any file."""
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
     pack_roots = _load_registry_pack_roots(reg)
     roots = _default_skill_roots(home, extra_roots=extra_roots, project_dir=project_dir)
@@ -408,7 +466,7 @@ def scan_installed_skills(
     for root_spec in roots:
         tool = root_spec["tool"]
         tier_hint = root_spec["tier_hint"]
-        rpath = Path(root_spec["path"])
+        rpath = _abs_no_deref(root_spec["path"])
         exists = rpath.is_dir()
         scanned_roots.append({
             "tool": tool,
@@ -436,13 +494,14 @@ def scan_installed_skills(
         })
 
         for entry_path, is_sym, rel_name in entries:
+            abs_entry = _abs_no_deref(entry_path)
             tier, managed_pid, resolved_dir, link_target = _classify_entry(
-                entry_path, is_sym, tier_hint, pack_roots, os_stock_prefixes
+                abs_entry, is_sym, tier_hint, pack_roots, os_stock_prefixes, home_dir=home
             )
             loc_record = {
                 "tool": tool,
                 "root": str(rpath),
-                "entry_path": str(entry_path),
+                "entry_path": str(abs_entry),
                 "rel_name": rel_name,
                 "is_symlink": is_sym,
                 "symlink_target": link_target,
@@ -450,35 +509,37 @@ def scan_installed_skills(
             }
             if tier == TIER_BROKEN or resolved_dir is None:
                 broken_entries.append({
-                    "name": entry_path.name,
+                    "name": abs_entry.name,
                     "tier": TIER_BROKEN,
                     **loc_record,
                 })
                 continue
 
-            skill_md_path = resolved_dir / "SKILL.md"
-            if skill_md_path.is_symlink():
-                try:
-                    skill_md_path = skill_md_path.resolve(strict=True)
-                except OSError:
-                    broken_entries.append({"name": entry_path.name, "tier": TIER_BROKEN, **loc_record})
-                    continue
-
             try:
-                skill_md_bytes = skill_md_path.read_bytes()
-            except OSError:
-                broken_entries.append({"name": entry_path.name, "tier": TIER_BROKEN, **loc_record})
+                docs, file_hashes, tree_warnings, non_md_paths = _read_safe_md_tree(
+                    resolved_dir, root_boundary=resolved_dir
+                )
+            except (OSError, ValueError) as exc:
+                broken_entries.append({
+                    "name": abs_entry.name,
+                    "tier": TIER_BROKEN,
+                    "error": str(exc),
+                    **loc_record,
+                })
                 continue
 
-            meta, fm_bytes, skill_body_bytes = _parse_skill_meta(skill_md_bytes)
-            md_sha = _sha256_bytes(skill_md_bytes)
+            if "SKILL.md" not in docs:
+                broken_entries.append({
+                    "name": abs_entry.name,
+                    "tier": TIER_BROKEN,
+                    "warnings": tree_warnings,
+                    **loc_record,
+                })
+                continue
 
-            try:
-                docs, file_hashes, tree_warnings = _read_safe_md_tree(resolved_dir)
-            except (OSError, ValueError) as exc:
-                docs = {"SKILL.md": skill_md_bytes.decode("utf-8", errors="replace")}
-                file_hashes = {"SKILL.md": md_sha}
-                tree_warnings = [str(exc)]
+            skill_md_bytes = docs["SKILL.md"].encode("utf-8")
+            meta, fm_bytes, skill_body_bytes = _parse_skill_meta(skill_md_bytes)
+            md_sha = file_hashes["SKILL.md"]
 
             companion_bytes = sum(
                 len(txt.encode("utf-8")) for fn, txt in docs.items() if fn != "SKILL.md"
@@ -493,11 +554,11 @@ def scan_installed_skills(
 
             canon_key = f"{tier}:{resolved_dir}"
             if canon_key not in by_canonical:
-                raw_name = str(meta.get("name") or "").strip() or entry_path.name
+                raw_name = str(meta.get("name") or "").strip() or abs_entry.name
                 raw_desc = str(meta.get("description") or "").strip()
                 by_canonical[canon_key] = {
                     "canonical_key": canon_key,
-                    "name": entry_path.name,
+                    "name": abs_entry.name,
                     "frontmatter_name": raw_name,
                     "description": raw_desc,
                     "tier": tier,
@@ -506,6 +567,8 @@ def scan_installed_skills(
                     "resolved_dir": str(resolved_dir),
                     "skill_md_sha256": md_sha,
                     "file_hashes": file_hashes,
+                    "flat_file_hashes": {fn: _sha256_bytes(txt.encode("utf-8")) for fn, txt in docs.items()},
+                    "non_md_files": non_md_paths,
                     "file_count": len(docs),
                     "frontmatter_bytes": fm_bytes,
                     "body_bytes": skill_body_bytes,
@@ -536,15 +599,11 @@ def scan_installed_skills(
             "total_tokens": _estimate_tokens(tot_sum),
         }
 
-    # Active session totals count each tool root's injected frontmatter/body tokens.
     active_fm_bytes = sum(t["frontmatter_bytes"] for t in per_tool_totals.values())
     active_total_bytes = sum(t["total_bytes"] for t in per_tool_totals.values())
 
     reclaimable_user_fm = sum(
-        loc_fm
-        for s in skills_list
-        if s["tier"] == TIER_USER
-        for loc_fm in [s["frontmatter_bytes"] * len(s["locations"])]
+        s["frontmatter_bytes"] * len(s["locations"]) for s in skills_list if s["tier"] == TIER_USER
     )
     reclaimable_user_total = sum(
         s["total_bytes"] * len(s["locations"]) for s in skills_list if s["tier"] == TIER_USER
@@ -591,20 +650,54 @@ def _slug_part(text: str) -> str:
     return cleaned or "skill"
 
 
-def _deterministic_slug(namespace: str, raw_name: str, used: set[str], canonical_key: str) -> str:
-    prefix = _TOOL_PREFIX_MAP.get(namespace, _slug_part(namespace))
-    base_name = _slug_part(raw_name)
-    candidate = f"{prefix}--{base_name}"
-    if candidate not in used and build_upstream.SLUG_RE.fullmatch(candidate):
-        used.add(candidate)
-        return candidate
-    suffix = _sha256_bytes(canonical_key.encode("utf-8"))[:6]
-    disamb = f"{prefix}--{base_name}-{suffix}"
-    while disamb in used:
-        suffix = _sha256_bytes((canonical_key + disamb).encode("utf-8"))[:6]
-        disamb = f"{prefix}--{base_name}-{suffix}"
-    used.add(disamb)
-    return disamb
+def _assign_stable_slugs(
+    candidates: list[dict],
+    prev_slug_by_canon: dict[str, str],
+) -> dict[str, str]:
+    """Assign deterministic, collision-stable slugs independent of sibling removal."""
+    assigned: dict[str, str] = {}
+    used_slugs: set[str] = set()
+
+    # Preserve existing slugs for surviving canonical keys first so removing a neighbor never mutates a slug.
+    for item in candidates:
+        ckey = item["canonical_key"]
+        prev = prev_slug_by_canon.get(ckey)
+        if prev and prev not in used_slugs and build_upstream.SLUG_RE.fullmatch(prev):
+            assigned[ckey] = prev
+            used_slugs.add(prev)
+
+    # Detect normalized-base collisions among unassigned + preserved slugs so colliding shapes get hash suffixes.
+    remaining = [item for item in candidates if item["canonical_key"] not in assigned]
+    base_counts: dict[str, int] = {}
+    for item in candidates:
+        prefix = _TOOL_PREFIX_MAP.get(item["primary_tool"], _slug_part(item["primary_tool"]))
+        base = f"{prefix}--{_slug_part(item['name'])}"
+        base_counts[base] = base_counts.get(base, 0) + 1
+
+    for item in remaining:
+        ckey = item["canonical_key"]
+        prefix = _TOOL_PREFIX_MAP.get(item["primary_tool"], _slug_part(item["primary_tool"]))
+        base = f"{prefix}--{_slug_part(item['name'])}"
+        if base_counts[base] == 1 and base not in used_slugs and build_upstream.SLUG_RE.fullmatch(base):
+            assigned[ckey] = base
+            used_slugs.add(base)
+            continue
+        # If multiple skills share a normalized base (e.g., foo-bar and foo_bar), give exact lowercase-hyphen form
+        # priority when unique, and give non-canonical forms a stable hash of their canonical_key.
+        is_exact_slug = f"{prefix}--{item['name']}" == base
+        if is_exact_slug and base not in used_slugs and build_upstream.SLUG_RE.fullmatch(base):
+            assigned[ckey] = base
+            used_slugs.add(base)
+            continue
+        suffix = _sha256_bytes(ckey.encode("utf-8"))[:6]
+        cand = f"{base}-{suffix}"
+        while cand in used_slugs:
+            suffix = _sha256_bytes((ckey + cand).encode("utf-8"))[:6]
+            cand = f"{base}-{suffix}"
+        assigned[ckey] = cand
+        used_slugs.add(cand)
+
+    return assigned
 
 
 @contextmanager
@@ -625,8 +718,8 @@ def _scoped_engine_env(up_db: Path, local_dir: Path, reg_db: Path):
 
 
 def _ensure_local_db_initialized(up_db: Path, local_dir: Path, reg_db: Path, meta: dict) -> Path:
-    local_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(local_dir, 0o700)
+    with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
+        pass
     with _scoped_engine_env(up_db, local_dir, reg_db):
         with engine._local_lock(local_dir):
             with engine._local_db_tx_locked(local_dir, meta=meta):
@@ -656,12 +749,9 @@ def _register_headless_pack(
     local_db: Path,
 ) -> None:
     """Register a data-only pack (no CLI symlink or routers in ~/.agents/skills) in registry.db."""
-    # Register via engine first while temporary cli_name exists or directly clear cli_path cleanly under lock.
-    reg_db.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(reg_db.parent, 0o700)
-    up_abs = Path(os.path.abspath(str(up_db)))
-    loc_abs = Path(os.path.abspath(str(local_db)))
-    reg_abs = Path(os.path.abspath(str(reg_db)))
+    up_abs = _abs_no_deref(up_db)
+    loc_abs = _abs_no_deref(local_db)
+    reg_abs = _abs_no_deref(reg_db)
     engine._assert_distinct_db_paths([
         ("upstream_db", up_abs),
         ("local_db", loc_abs),
@@ -670,6 +760,8 @@ def _register_headless_pack(
     now_iso = _now_utc_iso()
     with engine._open_safe_dir_fd(reg_abs.parent, label="registry directory", create=True, mode=0o700) as dfd:
         with engine._acquire_dir_lock(dfd, reg_abs.parent, f"{reg_abs.name}.lock", label="registry lock"):
+            for fname in (reg_abs.name, f"{reg_abs.name}-wal", f"{reg_abs.name}-shm", f"{reg_abs.name}-journal"):
+                engine._check_safe_file_in_dir(dfd, fname, label=fname, display_path=reg_abs.with_name(fname))
             existed_nonempty = False
             try:
                 dfd_reg = engine._open_safe_file_in_dir(
@@ -754,20 +846,45 @@ def _observed_pack_config() -> dict:
     }
 
 
-def _collect_observed_skills(report: dict) -> tuple[list[dict], list[str]]:
-    """Prepare normalized observed skill entries with deterministic slugs and docs."""
-    used_slugs: set[str] = set()
+def _load_snapshot_manifest(manifest_path: Path) -> tuple[dict, dict[str, dict], dict[str, str]]:
+    """Return (raw_snap, skills_by_slug, slug_by_canonical_key)."""
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return {}, {}, {}
+    try:
+        snap = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}, {}
+    by_slug: dict[str, dict] = {}
+    by_canon: dict[str, str] = {}
+    for entry in snap.get("skills") or []:
+        if not isinstance(entry, dict):
+            continue
+        sl = entry.get("slug")
+        ck = entry.get("canonical_key")
+        if sl:
+            by_slug[sl] = entry
+        if sl and ck:
+            by_canon[ck] = sl
+    return snap, by_slug, by_canon
+
+
+def _collect_observed_skills(
+    report: dict,
+    prev_slug_by_canon: dict[str, str] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Prepare normalized observed skill entries with stable deterministic slugs and docs."""
     collected: list[dict] = []
     warnings: list[str] = []
 
     candidates = [s for s in report["skills"] if s["tier"] in ACTIVE_OBSERVED_TIERS]
     candidates.sort(key=lambda s: (s["tier"], s["primary_tool"], s["name"], s["resolved_dir"]))
+    slug_map = _assign_stable_slugs(candidates, prev_slug_by_canon or {})
 
     for item in candidates:
-        slug = _deterministic_slug(item["primary_tool"], item["name"], used_slugs, item["canonical_key"])
+        slug = slug_map[item["canonical_key"]]
         rdir = Path(item["resolved_dir"])
         try:
-            docs, file_hashes, doc_warns = _read_safe_md_tree(rdir)
+            docs, file_hashes, doc_warns, _ = _read_safe_md_tree(rdir, root_boundary=rdir)
             warnings.extend(doc_warns)
         except (OSError, ValueError) as exc:
             warnings.append(f"skipped {rdir}: {exc}")
@@ -775,7 +892,6 @@ def _collect_observed_skills(report: dict) -> tuple[list[dict], list[str]]:
         if "SKILL.md" not in docs:
             warnings.append(f"skipped {rdir}: missing readable SKILL.md")
             continue
-        # Ensure frontmatter exists with safe name/description for build_upstream.
         raw_skill_md = docs["SKILL.md"]
         if not raw_skill_md.lstrip().startswith("---"):
             desc = item.get("description") or f"Observed {item['tier']} skill ({item['primary_tool']})"
@@ -808,14 +924,16 @@ def sync_observed_pack(
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
     apply: bool = False,
 ) -> dict:
-    """Mirror all observed skills into the headless installed-skills dual-DB pack.
+    """Mirror all observed skills into the headless installed-skills dual-DB pack."""
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
-    When apply=False (default), returns a dry-run plan without modifying any file on disk.
-    Never modifies any source skill directory or local.db override rows.
-    """
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    pack_dir = droot / "packs" / OBSERVED_PACK_ID
+    up_db = pack_dir / "upstream.db"
+    local_dir = pack_dir / "local"
+    local_db = local_dir / "local.db"
+    manifest_path = pack_dir / "snapshot-manifest.json"
+
+    prev_snap, _, prev_canon_slugs = _load_snapshot_manifest(manifest_path)
 
     report = scan_installed_skills(
         home_dir=home,
@@ -825,20 +943,7 @@ def sync_observed_pack(
         project_dir=project_dir,
         os_stock_prefixes=os_stock_prefixes,
     )
-    collected, warnings = _collect_observed_skills(report)
-
-    pack_dir = droot / "packs" / OBSERVED_PACK_ID
-    up_db = pack_dir / "upstream.db"
-    local_dir = pack_dir / "local"
-    local_db = local_dir / "local.db"
-    manifest_path = pack_dir / "snapshot-manifest.json"
-
-    prev_manifest = {}
-    if manifest_path.is_file() and not manifest_path.is_symlink():
-        try:
-            prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            prev_manifest = {}
+    collected, warnings = _collect_observed_skills(report, prev_slug_by_canon=prev_canon_slugs)
 
     diff_preview = diff_observed_pack(
         home_dir=home,
@@ -861,7 +966,7 @@ def sync_observed_pack(
         "manifest_path": str(manifest_path),
         "skill_count": len(collected),
         "warnings": warnings,
-        "had_previous_snapshot": bool(prev_manifest),
+        "had_previous_snapshot": bool(prev_snap),
         "diff": {
             "added_count": len(diff_preview["added"]),
             "removed_count": len(diff_preview["removed"]),
@@ -885,8 +990,8 @@ def sync_observed_pack(
     if not apply:
         return result
 
-    droot.mkdir(parents=True, exist_ok=True)
-    os.chmod(droot, 0o700)
+    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
+        pass
     pack_dir.mkdir(parents=True, exist_ok=True)
 
     pack_cfg = _observed_pack_config()
@@ -926,6 +1031,10 @@ def sync_observed_pack(
         )
         _finalize_headless_upstream(staged_up)
         os.replace(staged_up, up_db)
+
+    build_summary["out"] = str(up_db)
+    build_summary["sha256"] = _sha256_bytes(up_db.read_bytes())
+    build_summary["size_bytes"] = up_db.stat().st_size
 
     meta_for_local = {
         "pack_id": OBSERVED_PACK_ID,
@@ -981,14 +1090,30 @@ def _load_active_local_overrides(local_db: Path) -> list[dict]:
 
 
 def _matching_override_ids(slug: str, active_overrides: list[dict]) -> list[str]:
-    prefix = f"skill:{slug}/"
+    prefix_slash = f"skill:{slug}/"
+    prefix_hash = f"skill:{slug}#"
     exact_skill = f"skill:{slug}"
     matched = []
     for ov in active_overrides:
         src = str(ov.get("source_slug") or "").strip()
-        if src == slug or src == exact_skill or src.startswith(prefix):
+        if src == slug or src == exact_skill or src.startswith(prefix_slash) or src.startswith(prefix_hash):
             matched.append(str(ov["id"]))
     return matched
+
+
+def _unified_text_diff(old_txt: str, cur_txt: str, fromfile: str, tofile: str, context_lines: int) -> str:
+    old_lines = old_txt.splitlines()
+    cur_lines = cur_txt.splitlines()
+    return "\n".join(
+        difflib.unified_diff(
+            old_lines,
+            cur_lines,
+            fromfile=fromfile,
+            tofile=tofile,
+            n=context_lines,
+            lineterm="",
+        )
+    )
 
 
 def diff_observed_pack(
@@ -1004,9 +1129,14 @@ def diff_observed_pack(
     collected: list[dict] | None = None,
 ) -> dict:
     """Compare live installed skills against the installed-skills snapshot and surface override reviews."""
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
+
+    pack_dir = droot / "packs" / OBSERVED_PACK_ID
+    manifest_path = pack_dir / "snapshot-manifest.json"
+    local_db = pack_dir / "local" / "local.db"
+
+    snap, prev_skills, prev_canon_slugs = _load_snapshot_manifest(manifest_path)
+    synced_at = str(snap.get("synced_at") or "")
 
     if report is None:
         report = scan_installed_skills(
@@ -1018,23 +1148,7 @@ def diff_observed_pack(
             os_stock_prefixes=os_stock_prefixes,
         )
     if collected is None:
-        collected, _ = _collect_observed_skills(report)
-
-    pack_dir = droot / "packs" / OBSERVED_PACK_ID
-    manifest_path = pack_dir / "snapshot-manifest.json"
-    local_db = pack_dir / "local" / "local.db"
-
-    prev_skills: dict[str, dict] = {}
-    synced_at = ""
-    if manifest_path.is_file() and not manifest_path.is_symlink():
-        try:
-            snap = json.loads(manifest_path.read_text(encoding="utf-8"))
-            synced_at = str(snap.get("synced_at") or "")
-            for entry in snap.get("skills") or []:
-                if isinstance(entry, dict) and entry.get("slug"):
-                    prev_skills[entry["slug"]] = entry
-        except (OSError, ValueError):
-            prev_skills = {}
+        collected, _ = _collect_observed_skills(report, prev_slug_by_canon=prev_canon_slugs)
 
     active_overrides = _load_active_local_overrides(local_db)
     live_by_slug = {item["slug"]: item for item in collected}
@@ -1072,30 +1186,38 @@ def diff_observed_pack(
     for slug in sorted(set(live_by_slug) & set(prev_skills)):
         cur = live_by_slug[slug]
         old = prev_skills[slug]
+        old_docs = old.get("doc_map") or {}
+        cur_docs = cur.get("docs") or {}
         old_hashes = old.get("file_hashes") or {}
         cur_hashes = cur.get("file_hashes") or {}
-        if old_hashes == cur_hashes and old.get("skill_md_sha256") == cur.get("skill_md_sha256"):
+        if (
+            old_hashes == cur_hashes
+            and old.get("skill_md_sha256") == cur.get("skill_md_sha256")
+            and set(old_docs.keys()) == set(cur_docs.keys())
+        ):
             unchanged_count += 1
             continue
 
-        old_docs = old.get("doc_map") or {}
-        cur_docs = cur.get("docs") or {}
         file_diffs: list[dict] = []
         all_files = sorted(set(old_docs) | set(cur_docs))
         for fn in all_files:
+            in_old = fn in old_docs
+            in_cur = fn in cur_docs
             old_txt = old_docs.get(fn, "")
             cur_txt = cur_docs.get(fn, "")
-            if old_txt == cur_txt:
+            if in_old == in_cur and old_txt == cur_txt:
                 continue
-            udiff = "".join(difflib.unified_diff(
-                old_txt.splitlines(keepends=True),
-                cur_txt.splitlines(keepends=True),
-                fromfile=f"snapshot/{slug}/{fn}",
-                tofile=f"live/{slug}/{fn}",
-                n=context_lines,
-            ))
+            status = "modified" if (in_old and in_cur) else ("added" if in_cur else "removed")
+            udiff = _unified_text_diff(
+                old_txt,
+                cur_txt,
+                f"snapshot/{slug}/{fn}" if in_old else "/dev/null",
+                f"live/{slug}/{fn}" if in_cur else "/dev/null",
+                context_lines,
+            )
             file_diffs.append({
                 "file": fn,
+                "status": status,
                 "old_bytes": len(old_txt.encode("utf-8")),
                 "new_bytes": len(cur_txt.encode("utf-8")),
                 "unified_diff": udiff,
@@ -1143,11 +1265,11 @@ def _env_prefix_for_pack(pack_id: str) -> str:
 def _rebuild_user_pack(
     pack_dir: Path,
     pack_cfg: dict,
+    local_dir: Path,
     reg_db: Path,
 ) -> dict:
     src_dir = pack_dir / "source"
     rendered_dir = pack_dir / "rendered"
-    local_dir = pack_dir / "local"
 
     summary = render_pack.render_pack(
         pack_cfg,
@@ -1198,9 +1320,8 @@ def init_user_pack(
     if pack_id == OBSERVED_PACK_ID:
         raise ValueError(f"pack_id {OBSERVED_PACK_ID!r} is reserved for the observed mirror pack")
 
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
+    local_dir = _user_pack_local_dir(home, droot, pack_id, explicit_data_root=(data_root is not None))
 
     pack_dir = droot / "packs" / pack_id
     src_dir = pack_dir / "source"
@@ -1208,11 +1329,11 @@ def init_user_pack(
     if (src_dir / "pack.json").exists():
         raise FileExistsError(f"pack {pack_id!r} already exists at {pack_dir}")
 
-    droot.mkdir(parents=True, exist_ok=True)
-    os.chmod(droot, 0o700)
+    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
+        pass
     skills_dir.mkdir(parents=True, exist_ok=True)
-    (pack_dir / "local").mkdir(parents=True, exist_ok=True)
-    os.chmod(pack_dir / "local", 0o700)
+    with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
+        pass
 
     display_name = (name or f"Custom Pack: {pack_id}").strip()
     desc = (description or f"User-managed Opinionated AI pack ({pack_id}).").strip()
@@ -1242,7 +1363,7 @@ def init_user_pack(
     _atomic_write_text(src_dir / "categories.json", json.dumps({"general": "General"}, indent=2) + "\n", mode=0o644)
     _atomic_write_text(src_dir / "problems.jsonl", "", mode=0o644)
 
-    built = _rebuild_user_pack(pack_dir, pack_cfg, reg)
+    built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
     return {
         "pack_id": pack_id,
         "name": display_name,
@@ -1310,20 +1431,11 @@ def import_skill_to_pack(
     registry_path: Path | None = None,
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
-    """Import an actionable installed skill directory into a user-owned pack.
+    """Import an actionable installed skill directory into a user-owned pack."""
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
-    Refuses vendor-builtin and plugin-managed sources, runs Luddite Scout pre-flight
-    when available, previews in dry-run mode by default (apply=False), and rebuilds the
-    target pack atomically when apply=True.
-    """
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
-
-    raw_str = str(skill_path)
-    _validate_no_nul(raw_str, "skill_path")
-    cand = Path(os.path.abspath(os.path.expanduser(raw_str)))
-    if not cand.exists():
+    cand = _abs_no_deref(skill_path)
+    if not cand.exists() and not cand.is_symlink():
         raise FileNotFoundError(f"skill path not found: {cand}")
 
     is_sym = cand.is_symlink()
@@ -1333,21 +1445,16 @@ def import_skill_to_pack(
         TIER_USER,
         _load_registry_pack_roots(reg),
         os_stock_prefixes,
+        home_dir=home,
     )
     if tier == TIER_BROKEN or resolved is None:
         raise ValueError(f"refusing invalid or broken skill path: {cand}")
     if tier == TIER_MANAGED:
         raise ValueError(f"refusing managed Opinionated AI skill from pack {managed_pid!r}: {cand}")
+    if tier in {TIER_VENDOR, TIER_PLUGIN}:
+        raise ValueError(f"refusing read-only {tier} skill: {cand}")
     if tier == TIER_OS_STOCK and not include_os_stock:
         raise ValueError(f"refusing OS stock skill without include_os_stock=True: {cand}")
-
-    # Explicitly refuse if source sits under a vendor-builtin or plugin-managed directory.
-    res_str = str(resolved)
-    for rspec in _default_skill_roots(home):
-        if rspec["tier_hint"] in {TIER_VENDOR, TIER_PLUGIN}:
-            r_abs = str(Path(rspec["path"]).resolve()) if Path(rspec["path"]).exists() else str(rspec["path"])
-            if res_str == r_abs or res_str.startswith(r_abs + "/"):
-                raise ValueError(f"refusing read-only {rspec['tier_hint']} skill ({rspec['tool']}): {cand}")
 
     if pack_id == OBSERVED_PACK_ID:
         raise ValueError(f"cannot import directly into {OBSERVED_PACK_ID!r}; use sync-observed or choose a user pack")
@@ -1357,7 +1464,7 @@ def import_skill_to_pack(
     if not pack_json.is_file():
         raise FileNotFoundError(f"target user pack {pack_id!r} not initialized at {pack_dir} (run pack-init first)")
 
-    docs, file_hashes, warnings = _read_safe_md_tree(resolved)
+    docs, file_hashes, warnings, non_md_paths = _read_safe_md_tree(resolved, root_boundary=resolved)
     if "SKILL.md" not in docs:
         raise ValueError(f"missing readable SKILL.md inside {resolved}")
 
@@ -1372,8 +1479,8 @@ def import_skill_to_pack(
         allow_findings=allow_scout_findings,
     )
 
-    skill_md_raw = (resolved / "SKILL.md").read_bytes()
-    meta, fm_bytes, body_bytes = _parse_skill_meta(skill_md_raw)
+    skill_md_raw = docs["SKILL.md"].encode("utf-8")
+    meta, fm_bytes, _ = _parse_skill_meta(skill_md_raw)
     dest_skill_dir = src_dir / "skills" / target_slug
 
     res_payload = {
@@ -1386,7 +1493,8 @@ def import_skill_to_pack(
         "apply": bool(apply),
         "file_count": len(docs),
         "files": sorted(docs.keys()),
-        "skill_md_sha256": _sha256_bytes(skill_md_raw),
+        "non_md_files": non_md_paths,
+        "skill_md_sha256": file_hashes["SKILL.md"],
         "frontmatter_bytes": fm_bytes,
         "total_bytes": sum(len(v.encode("utf-8")) for v in docs.values()),
         "scout": scout_result,
@@ -1395,42 +1503,47 @@ def import_skill_to_pack(
     if not apply:
         return res_payload
 
-    pack_cfg = json.loads(pack_json.read_text(encoding="utf-8"))
-    with tempfile.TemporaryDirectory(dir=src_dir / "skills", prefix=f".stage-{target_slug}.") as td:
-        stage_skill = Path(td)
+    prev_pack_json_text = pack_json.read_text(encoding="utf-8")
+    pack_cfg = json.loads(prev_pack_json_text)
+    local_dir = _user_pack_local_dir(home, droot, pack_id, explicit_data_root=(data_root is not None))
+
+    # Stage and store any previous skill directory outside src_dir/skills so build_upstream never scans backups.
+    with tempfile.TemporaryDirectory(dir=pack_dir, prefix=f".stage-import-{target_slug}.") as td:
+        work_dir = Path(td)
+        staged_skill = work_dir / "new-skill"
+        staged_skill.mkdir()
         for fn, text in docs.items():
-            (stage_skill / fn).write_text(text, encoding="utf-8")
-            os.chmod(stage_skill / fn, 0o644)
-        backup_dir = None
-        if dest_skill_dir.exists():
-            backup_dir = src_dir / "skills" / f".backup-{target_slug}-{os.getpid()}"
-            if backup_dir.exists():
-                shutil.rmtree(backup_dir)
-            os.replace(dest_skill_dir, backup_dir)
+            (staged_skill / fn).write_text(text, encoding="utf-8")
+            os.chmod(staged_skill / fn, 0o644)
+
+        backup_skill = work_dir / "prev-skill"
+        had_existing = dest_skill_dir.exists()
+        if had_existing:
+            os.replace(dest_skill_dir, backup_skill)
+
         try:
-            os.replace(stage_skill, dest_skill_dir)
+            os.replace(staged_skill, dest_skill_dir)
             if not pack_cfg.get("default_skill"):
                 pack_cfg["default_skill"] = target_slug
                 _atomic_write_text(pack_json, json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
-            built = _rebuild_user_pack(pack_dir, pack_cfg, reg)
+            built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
         except BaseException:
-            if backup_dir is not None and backup_dir.exists():
-                if dest_skill_dir.exists():
-                    shutil.rmtree(dest_skill_dir, ignore_errors=True)
-                os.replace(backup_dir, dest_skill_dir)
+            if dest_skill_dir.exists():
+                shutil.rmtree(dest_skill_dir, ignore_errors=True)
+            if had_existing and backup_skill.exists():
+                os.replace(backup_skill, dest_skill_dir)
+            _atomic_write_text(pack_json, prev_pack_json_text, mode=0o644)
             raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir)
 
     res_payload.update(built)
     res_payload["meta_name"] = meta.get("name", target_slug)
     return res_payload
 
 
-def _find_imported_skill_hashes(droot: Path, pack_id: str | None) -> dict[str, dict]:
-    """Return map {skill_md_sha256: {'pack_id': ..., 'slug': ...}} across user packs."""
+def _find_imported_skill_trees(droot: Path, pack_id: str | None) -> list[dict]:
+    """Return full markdown file-hash trees for imported skills across user packs."""
     packs_dir = droot / "packs"
-    out: dict[str, dict] = {}
+    out: list[dict] = []
     if not packs_dir.is_dir():
         return out
     targets = [packs_dir / pack_id] if pack_id else sorted(packs_dir.iterdir())
@@ -1443,10 +1556,19 @@ def _find_imported_skill_hashes(droot: Path, pack_id: str | None) -> dict[str, d
         for sdir in sorted(skills_src.iterdir()):
             if not sdir.is_dir() or sdir.is_symlink():
                 continue
-            smd = sdir / "SKILL.md"
-            if smd.is_file() and not smd.is_symlink():
-                digest = _sha256_bytes(smd.read_bytes())
-                out[digest] = {"pack_id": pdir.name, "slug": sdir.name}
+            try:
+                docs, _, _, _ = _read_safe_md_tree(sdir, root_boundary=skills_src)
+            except (OSError, ValueError):
+                continue
+            if "SKILL.md" not in docs:
+                continue
+            flat_hashes = {fn: _sha256_bytes(txt.encode("utf-8")) for fn, txt in docs.items()}
+            out.append({
+                "pack_id": pdir.name,
+                "slug": sdir.name,
+                "skill_md_sha256": flat_hashes["SKILL.md"],
+                "flat_file_hashes": flat_hashes,
+            })
     return out
 
 
@@ -1461,10 +1583,8 @@ def plan_cleanup(
     project_dir: Path | None = None,
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
-    """Plan reversible displacement of standalone installed skills already imported into a pack."""
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    """Plan reversible displacement of standalone installed skills strictly matching an imported pack tree."""
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
     if pack_id == OBSERVED_PACK_ID:
         raise ValueError(f"cannot displace skills against read-only pack {OBSERVED_PACK_ID!r}")
@@ -1477,7 +1597,7 @@ def plan_cleanup(
         project_dir=project_dir,
         os_stock_prefixes=os_stock_prefixes,
     )
-    imported_hashes = _find_imported_skill_hashes(droot, pack_id)
+    imported_trees = _find_imported_skill_trees(droot, pack_id)
 
     eligible_tiers = {TIER_USER}
     if include_os_stock:
@@ -1497,26 +1617,47 @@ def plan_cleanup(
                 "reason": "protected read-only tier",
             })
             continue
-        match = imported_hashes.get(item["skill_md_sha256"])
-        if not match:
+
+        # Symlink cleanup leaves target untouched, so symlink cleanup only requires exact tree match;
+        # directory cleanup also refuses if live directory contains non-markdown files or warnings.
+        live_flat_hashes = item.get("flat_file_hashes") or {}
+        tree_match = next(
+            (t for t in imported_trees if t["flat_file_hashes"] == live_flat_hashes),
+            None,
+        )
+        if tree_match is None:
+            reason = (
+                "companion markdown files differ from imported pack"
+                if any(t["skill_md_sha256"] == item["skill_md_sha256"] for t in imported_trees)
+                else "not imported into target user pack"
+            )
             skipped.append({
                 "name": item["name"],
                 "tier": tier,
-                "reason": "not imported into target user pack",
+                "reason": reason,
             })
             continue
+
         for loc in item["locations"]:
             if loc["tier"] not in eligible_tiers:
+                continue
+            if not loc["is_symlink"] and (item.get("non_md_files") or item.get("warnings")):
+                skipped.append({
+                    "name": item["name"],
+                    "tier": loc["tier"],
+                    "entry_path": loc["entry_path"],
+                    "reason": "live skill directory contains non-markdown files or skipped entries not imported",
+                })
                 continue
             displaceable.append({
                 "name": item["name"],
                 "tier": loc["tier"],
                 "tool": loc["tool"],
-                "entry_path": loc["entry_path"],
+                "entry_path": str(_abs_no_deref(loc["entry_path"])),
                 "is_symlink": loc["is_symlink"],
                 "symlink_target": loc["symlink_target"],
-                "imported_pack_id": match["pack_id"],
-                "imported_slug": match["slug"],
+                "imported_pack_id": tree_match["pack_id"],
+                "imported_slug": tree_match["slug"],
                 "skill_md_sha256": item["skill_md_sha256"],
                 "frontmatter_bytes": item["frontmatter_bytes"],
                 "total_bytes": item["total_bytes"],
@@ -1536,6 +1677,25 @@ def plan_cleanup(
     }
 
 
+def _rollback_displaced_records(completed: list[dict], batch_dir: Path) -> bool:
+    all_restored = True
+    for rec in reversed(completed):
+        dest = Path(rec["entry_path"])
+        try:
+            if rec.get("kind") == "symlink":
+                if not dest.exists() and not dest.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(rec["symlink_target"], dest)
+            else:
+                bpath = batch_dir / rec["backup_rel"]
+                if bpath.exists() and not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(bpath), str(dest))
+        except OSError:
+            all_restored = False
+    return all_restored
+
+
 def apply_cleanup(
     *,
     pack_id: str | None = None,
@@ -1548,10 +1708,8 @@ def apply_cleanup(
     project_dir: Path | None = None,
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
-    """Reversibly displace imported skills to <data_root>/displaced/<stamp>/ with manifest.json."""
-    home = Path(home_dir) if home_dir is not None else Path.home()
-    droot = Path(data_root) if data_root is not None else default_data_root(home_dir=home)
-    reg = Path(registry_path) if registry_path is not None else default_registry_path(data_root=droot, home_dir=home)
+    """Reversibly displace imported skills to <data_root>/displaced/<stamp>/ with atomic recovery manifest."""
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
     plan = plan_cleanup(
         pack_id=pack_id,
@@ -1567,8 +1725,10 @@ def apply_cleanup(
         return {"apply": False, **plan}
 
     displaced_root = droot / "displaced"
-    displaced_root.mkdir(parents=True, exist_ok=True)
-    os.chmod(displaced_root, 0o700)
+    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
+        pass
+    with engine._open_safe_dir_fd(displaced_root, label="displaced directory", create=True, mode=0o700):
+        pass
 
     slug_suffix = pack_id or "all"
     batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}"
@@ -1577,44 +1737,81 @@ def apply_cleanup(
         batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}-{suffix_idx}"
         suffix_idx += 1
     batch_dir.mkdir(mode=0o700)
+    manifest_path = batch_dir / "manifest.json"
 
-    records: list[dict] = []
+    planned_records: list[dict] = []
     for idx, item in enumerate(plan["displaceable"]):
-        src = Path(item["entry_path"])
-        if not (src.exists() or src.is_symlink()):
-            continue
+        src = _abs_no_deref(item["entry_path"])
         if item["is_symlink"]:
-            target = os.readlink(src)
-            src.unlink()
-            records.append({
+            planned_records.append({
                 **item,
+                "entry_path": str(src),
                 "kind": "symlink",
-                "symlink_target": target,
                 "backup_rel": "",
             })
         else:
             bname = f"{idx:03d}-{_slug_part(item['tool'])}-{_slug_part(item['name'])}"
-            backup_path = batch_dir / bname
-            shutil.move(str(src), str(backup_path))
-            records.append({
+            planned_records.append({
                 **item,
+                "entry_path": str(src),
                 "kind": "directory",
                 "backup_rel": bname,
             })
 
-    manifest_path = batch_dir / "manifest.json"
-    manifest = {
-        "schema_version": AUDIT_SCHEMA_VERSION,
-        "created_at": _now_utc_iso(),
-        "pack_id": pack_id or "*",
-        "records": records,
-    }
-    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n", mode=0o600)
+    # Write in-progress recovery manifest BEFORE mutating any skill entry, and rollback on failure.
+    _atomic_write_text(
+        manifest_path,
+        json.dumps(
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "created_at": _now_utc_iso(),
+                "status": "in-progress",
+                "pack_id": pack_id or "*",
+                "records": planned_records,
+            },
+            indent=2,
+        ) + "\n",
+        mode=0o600,
+    )
+
+    completed: list[dict] = []
+    try:
+        for rec in planned_records:
+            src = Path(rec["entry_path"])
+            if not (src.exists() or src.is_symlink()):
+                continue
+            if rec["kind"] == "symlink":
+                target = os.readlink(src)
+                src.unlink()
+                completed.append({**rec, "symlink_target": target})
+            else:
+                backup_path = batch_dir / rec["backup_rel"]
+                shutil.move(str(src), str(backup_path))
+                completed.append(rec)
+    except BaseException:
+        if _rollback_displaced_records(completed, batch_dir):
+            shutil.rmtree(batch_dir, ignore_errors=True)
+        raise
+
+    _atomic_write_text(
+        manifest_path,
+        json.dumps(
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "created_at": _now_utc_iso(),
+                "status": "committed",
+                "pack_id": pack_id or "*",
+                "records": completed,
+            },
+            indent=2,
+        ) + "\n",
+        mode=0o600,
+    )
     return {
         "apply": True,
         "batch_dir": str(batch_dir),
         "manifest_path": str(manifest_path),
-        "displaced_count": len(records),
+        "displaced_count": len(completed),
         **plan,
     }
 
@@ -1625,36 +1822,55 @@ def restore_cleanup(
     force: bool = False,
 ) -> dict:
     """Restore displaced directories and symlinks recorded in a cleanup manifest.json."""
-    mpath = Path(os.path.abspath(os.path.expanduser(str(manifest_path))))
+    mpath = _abs_no_deref(manifest_path)
     if not mpath.is_file() or mpath.is_symlink():
         raise FileNotFoundError(f"cleanup manifest not found: {mpath}")
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     batch_dir = mpath.parent
-    records = manifest.get("records") or []
+    records = manifest.get("records")
+    if not isinstance(records, list):
+        raise ValueError(f"invalid manifest records in {mpath}")
 
-    # Preflight every destination before restoring any entry so errors fail cleanly.
+    # Preflight every record before mutating any destination path.
+    validated_entries: list[tuple[dict, Path]] = []
     for rec in records:
-        dest = Path(rec["entry_path"])
+        if not isinstance(rec, dict):
+            raise ValueError("manifest record must be an object")
+        raw_dest = rec.get("entry_path")
+        if not isinstance(raw_dest, str) or not raw_dest:
+            raise ValueError("manifest record missing entry_path")
+        _validate_no_nul(raw_dest, "entry_path")
+        if not os.path.isabs(raw_dest):
+            raise ValueError(f"refusing relative entry_path in manifest: {raw_dest!r}")
+        dest = Path(raw_dest)
         if (dest.exists() or dest.is_symlink()) and not force:
             raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
-        if rec.get("kind") == "directory":
+        kind = rec.get("kind")
+        if kind == "symlink":
+            starget = rec.get("symlink_target")
+            if not isinstance(starget, str) or not starget:
+                raise ValueError(f"manifest symlink record missing symlink_target for {dest}")
+            _validate_no_nul(starget, "symlink_target")
+        elif kind == "directory":
             rel = str(rec.get("backup_rel") or "")
             if not rel or "/" in rel or "\\" in rel or rel in {".", ".."}:
                 raise ValueError(f"invalid backup_rel in manifest: {rel!r}")
             bpath = batch_dir / rel
             if not bpath.is_dir():
                 raise FileNotFoundError(f"backup directory missing: {bpath}")
+        else:
+            raise ValueError(f"invalid cleanup record kind: {kind!r}")
+        validated_entries.append((rec, dest))
 
     restored: list[str] = []
-    for rec in records:
-        dest = Path(rec["entry_path"])
+    for rec, dest in validated_entries:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if (dest.exists() or dest.is_symlink()) and force:
             if dest.is_symlink() or dest.is_file():
                 dest.unlink()
             else:
                 shutil.rmtree(dest)
-        if rec.get("kind") == "symlink":
+        if rec["kind"] == "symlink":
             os.symlink(rec["symlink_target"], dest)
         else:
             bpath = batch_dir / rec["backup_rel"]
