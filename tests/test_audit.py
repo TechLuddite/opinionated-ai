@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -44,6 +45,21 @@ def _write_skill(
 
 
 class AuditWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self._env_backup = {
+            k: os.environ.get(k)
+            for k in ("XDG_DATA_HOME", "OPINIONATED_LOCAL_DIR", "OPINIONATED_REGISTRY_DB")
+        }
+        for k in self._env_backup:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     def _setup_fake_home(self, root: Path):
         home = root / "home"
         droot = home / ".local" / "share" / "opinionated"
@@ -635,6 +651,88 @@ class AuditWorkflowTests(unittest.TestCase):
             self.assertTrue((home / ".agents" / "skills" / "skill-two").exists())
             self.assertEqual(list(displaced_root.iterdir()), [])
 
+            # F1c: interrupt AFTER shutil.move completes BEFORE completed.append() via custom move returning normally after raising KeyboardInterrupt
+            move_after_calls = {"n": 0}
+
+            def move_then_interrupt(src, dst):
+                move_after_calls["n"] += 1
+                res = real_move(src, dst)
+                if move_after_calls["n"] == 1:
+                    raise KeyboardInterrupt("interrupted right after move before append")
+                return res
+
+            with mock.patch("skillpack.audit.shutil.move", side_effect=move_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    audit.apply_cleanup(
+                        pack_id="p1",
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=ctx["stock_prefixes"],
+                    )
+            self.assertTrue(ctx["user_skill"].exists())
+            self.assertEqual(list(displaced_root.iterdir()), [])
+
+            # F1d: interrupted symlink cleanup restores unlinked first OS-stock symlink with exact target
+            audit.init_user_pack("p1-stock", home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(
+                ctx["stock_skill"],
+                "p1-stock",
+                include_os_stock=True,
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            real_unlink = Path.unlink
+            unlink_calls = {"n": 0}
+
+            def interrupt_second_symlink(self_path, missing_ok=False):
+                if self_path.is_symlink() and self_path.name == "omarchy-helper":
+                    unlink_calls["n"] += 1
+                    if unlink_calls["n"] == 2:
+                        raise KeyboardInterrupt("interrupted during symlink cleanup")
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with mock.patch("skillpack.audit.Path.unlink", autospec=True, side_effect=interrupt_second_symlink):
+                with self.assertRaises(KeyboardInterrupt):
+                    audit.apply_cleanup(
+                        pack_id="p1-stock",
+                        include_os_stock=True,
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=ctx["stock_prefixes"],
+                    )
+            self.assertTrue((home / ".agents" / "skills" / "omarchy-helper").is_symlink())
+            self.assertTrue((home / ".claude" / "skills" / "omarchy-helper").is_symlink())
+            self.assertEqual(os.readlink(home / ".agents" / "skills" / "omarchy-helper"), str(ctx["stock_skill"]))
+            self.assertEqual(list(displaced_root.iterdir()), [])
+
+            # F10a: overlapping destinations (--extra-root outer vs ~/.agents/skills/outer/inner) skipped safely;
+            # restore_cleanup rejects overlapping records and symlinked backup_rel
+            outer_skill = _write_skill(home / ".agents" / "skills", "outer-pkg", desc="Outer.")
+            inner_skill = _write_skill(outer_skill, "inner-pkg", desc="Inner.")
+            audit.init_user_pack("p-overlap", home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(outer_skill, "p-overlap", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            audit.import_skill_to_pack(inner_skill, "p-overlap", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
+            ov_plan = audit.plan_cleanup(
+                pack_id="p-overlap",
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                extra_roots=(outer_skill,),
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            self.assertEqual(len(ov_plan["displaceable"]), 1)
+            self.assertTrue(any("overlaps" in s["reason"] for s in ov_plan["skipped"]))
+            shutil.rmtree(outer_skill)
+            self.assertEqual(list(displaced_root.iterdir()), [])
+
             # F10: relative home_dir normalizes manifest entry_path to abs and restores from a different cwd
             other_cwd = root / "other-cwd"
             other_cwd.mkdir()
@@ -678,6 +776,23 @@ class AuditWorkflowTests(unittest.TestCase):
             bad_m_bak.write_text(json.dumps(dup_bak), encoding="utf-8")
             with self.assertRaises(ValueError):
                 audit.restore_cleanup(bad_m_bak)
+
+            overlap_m = json.loads(json.dumps(mdata))
+            overlap_m["records"][1]["entry_path"] = overlap_m["records"][0]["entry_path"] + "/nested"
+            bad_m_ov = mpath.with_name("bad-manifest-overlap.json")
+            bad_m_ov.write_text(json.dumps(overlap_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit.restore_cleanup(bad_m_ov)
+
+            sym_bak_m = json.loads(json.dumps(mdata))
+            sym_bak_name = "sym-backup-entry"
+            (mpath.parent / sym_bak_name).symlink_to(root)
+            sym_bak_m["records"][0]["backup_rel"] = sym_bak_name
+            bad_m_sym = mpath.with_name("bad-manifest-sym-bak.json")
+            bad_m_sym.write_text(json.dumps(sym_bak_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit.restore_cleanup(bad_m_sym)
+            (mpath.parent / sym_bak_name).unlink()
 
             # Restore from other_cwd succeeds cleanly
             os.chdir(other_cwd)
@@ -726,7 +841,48 @@ class AuditWorkflowTests(unittest.TestCase):
             self.assertEqual((droot / "packs" / "p2" / "source" / "pack.json").read_text(encoding="utf-8"), prev_pack_json)
             self.assertEqual(Path(first["upstream_db"]).read_bytes(), prev_up_bytes)
 
-            # F3b: If skill restore itself raises OSError, pack.json STILL restores and staging dir preserves prev-skill
+            # F3b: On fresh pack (no default_skill yet), failing engine.register_pack also reverts pack.json (no default_skill)
+            audit.init_user_pack("p2-fresh", home_dir=home, data_root=droot, registry_path=reg)
+            fresh_pack_json = droot / "packs" / "p2-fresh" / "source" / "pack.json"
+            prev_fresh_json = fresh_pack_json.read_text(encoding="utf-8")
+            self.assertNotIn("default_skill", json.loads(prev_fresh_json))
+            fresh_up_bytes = (droot / "packs" / "p2-fresh" / "rendered" / "p2-fresh" / "data" / "upstream.db").read_bytes()
+            with mock.patch("skillpack.audit.engine.register_pack", side_effect=RuntimeError("late register boom")):
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "p2-fresh",
+                        skip_scout=True,
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                    )
+            self.assertEqual(fresh_pack_json.read_text(encoding="utf-8"), prev_fresh_json)
+            self.assertFalse((droot / "packs" / "p2-fresh" / "source" / "skills" / "custom-scout").exists())
+            self.assertEqual(
+                (droot / "packs" / "p2-fresh" / "rendered" / "p2-fresh" / "data" / "upstream.db").read_bytes(),
+                fresh_up_bytes,
+            )
+
+            # F3c: Injecting OSError into shutil.copytree (rendered snapshot) leaves source/skills/custom-scout intact and removes staging
+            with mock.patch("skillpack.audit.shutil.copytree", side_effect=OSError("snapshot copytree failure")):
+                with self.assertRaises(OSError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "p2",
+                        skip_scout=True,
+                        apply=True,
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                    )
+            self.assertTrue((droot / "packs" / "p2" / "source" / "skills" / "custom-scout" / "SKILL.md").is_file())
+            self.assertIn("# Custom Scout", (droot / "packs" / "p2" / "source" / "skills" / "custom-scout" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertEqual(list((droot / "packs" / "p2").glob(".stage-import-*")), [])
+
+            # F3d: Fail engine.register_pack AFTER render_pack changed upstream.db AND fail os.replace on prev-skill:
+            # BOTH pack.json and rendered upstream.db still roll back while staging preserves prev-skill.
             real_replace = os.replace
 
             def fail_restore_skill(src, dst):
@@ -734,7 +890,7 @@ class AuditWorkflowTests(unittest.TestCase):
                     raise OSError("cannot move prev-skill back")
                 return real_replace(src, dst)
 
-            with mock.patch("skillpack.audit._rebuild_user_pack", side_effect=RuntimeError("rebuild boom")):
+            with mock.patch("skillpack.audit.engine.register_pack", side_effect=RuntimeError("late register boom")):
                 with mock.patch("skillpack.audit.os.replace", side_effect=fail_restore_skill):
                     with self.assertRaises(RuntimeError):
                         audit.import_skill_to_pack(
@@ -747,12 +903,16 @@ class AuditWorkflowTests(unittest.TestCase):
                             registry_path=reg,
                         )
             self.assertEqual((droot / "packs" / "p2" / "source" / "pack.json").read_text(encoding="utf-8"), prev_pack_json)
+            self.assertEqual(Path(first["upstream_db"]).read_bytes(), prev_up_bytes)
             preserved_stages = list((droot / "packs" / "p2").glob(".stage-import-*"))
             self.assertEqual(len(preserved_stages), 1)
             self.assertIn("# Custom Scout", (preserved_stages[0] / "prev-skill" / "SKILL.md").read_text(encoding="utf-8"))
+            # F2: Restore existing skill before final successful reimport so reimport exercises live prev-skill backup replacement
+            dest_skill = droot / "packs" / "p2" / "source" / "skills" / "custom-scout"
+            real_replace(str(preserved_stages[0] / "prev-skill"), str(dest_skill))
             shutil.rmtree(preserved_stages[0])
 
-            # Succeeding reimport cleans up staging and does not duplicate skills inside upstream.db
+            # Succeeding reimport over existing skill cleans up staging and does not duplicate skills inside upstream.db
             reimp = audit.import_skill_to_pack(
                 ctx["user_skill"],
                 "p2",
@@ -805,9 +965,34 @@ class AuditWorkflowTests(unittest.TestCase):
                 self.assertEqual(Path(sync["manifest_path"]).read_text(encoding="utf-8"), snap1_manifest)
                 shutil.rmtree(home / ".agents" / "skills" / "drift-added")
 
-                # F4: user pack created with omitted data_root writes local.db to $XDG_DATA_HOME/<pack_id>/local.db
+                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock so upstream.db matches manifest
+                conc_errors: list[BaseException] = []
+
+                def worker_sync():
+                    try:
+                        audit.sync_observed_pack(apply=True, os_stock_prefixes=ctx["stock_prefixes"])
+                    except BaseException as exc:  # pragma: no cover
+                        conc_errors.append(exc)
+
+                t1 = threading.Thread(target=worker_sync)
+                t2 = threading.Thread(target=worker_sync)
+                t1.start()
+                t2.start()
+                t1.join(timeout=30)
+                t2.join(timeout=30)
+                self.assertEqual(conc_errors, [])
+                final_snap = json.loads(Path(sync["manifest_path"]).read_text(encoding="utf-8"))
+                snap_slugs = sorted(sk["slug"] for sk in final_snap["skills"])
+                with sqlite3.connect(sync["upstream_db"]) as ucon:
+                    db_slugs = sorted(r[0] for r in ucon.execute("SELECT name FROM skills").fetchall())
+                self.assertEqual(db_slugs, snap_slugs)
+
+                # F4: user pack created with omitted data_root writes local.db to $XDG_DATA_HOME/<pack_id>/local.db,
+                # and explicit home_dir=home still honors XDG_DATA_HOME matching engine.local_dir_path()
                 upack = audit.init_user_pack("xdg-pack")
                 self.assertEqual(Path(upack["local_db"]), xdg / "xdg-pack" / "local.db")
+                explicit_home_pack = audit.init_user_pack("xdg-home-pack", home_dir=root / "other-home")
+                self.assertEqual(Path(explicit_home_pack["local_db"]), xdg / "xdg-home-pack" / "local.db")
                 audit.import_skill_to_pack(ctx["user_skill"], "xdg-pack", skip_scout=True, apply=True)
 
                 # CLI override add writes into the exact same local.db registered in registry.db
@@ -835,7 +1020,7 @@ class AuditWorkflowTests(unittest.TestCase):
                     rows = lc.execute("SELECT source_slug FROM local_entries WHERE active = 1").fetchall()
                 self.assertEqual([r[0] for r in rows], ["skill:custom-scout"])
 
-                # F4: <ENV_PREFIX>_LOCAL_DIR, OPINIONATED_LOCAL_DIR, and non-"opinionated" --data-root parity + legacy preservation
+                # F4: <ENV_PREFIX>_LOCAL_DIR, OPINIONATED_LOCAL_DIR, and non-"opinionated" --data-root parity + legacy migration
                 custom_data = root / "custom-data"
                 override_dir = root / "env-override-local"
                 with mock.patch.dict(os.environ, {"CUSTOM_DATA_PACK_LOCAL_DIR": str(override_dir)}, clear=False):
@@ -848,7 +1033,29 @@ class AuditWorkflowTests(unittest.TestCase):
                 noenv_pack = audit.init_user_pack("xdg-custom-root", data_root=custom_data, registry_path=reg)
                 self.assertEqual(Path(noenv_pack["local_db"]), xdg / "xdg-custom-root" / "local.db")
 
-                # Reimporting a legacy pack whose registered local_db sits inside pack_dir/local preserves that local.db
+                # Add a legacy override into packs/xdg-custom-root/local/local.db and register legacy path;
+                # reimport migrates legacy overrides into canonical CLI local.db AND CLI writes to the exact registered DB
+                subprocess.check_call(
+                    [
+                        noenv_pack["cli_path"],
+                        "override",
+                        "add",
+                        "--id",
+                        "legacy-ov-1",
+                        "--title",
+                        "Legacy Override",
+                        "--supersedes",
+                        "skill:custom-scout",
+                        "--source-slug",
+                        "skill:custom-scout",
+                        "--relation",
+                        "override",
+                        "--body",
+                        "Legacy body",
+                    ],
+                    env={**os.environ, **env_patch},
+                    stdout=subprocess.DEVNULL,
+                )
                 leg_pack_dir = custom_data / "packs" / "xdg-custom-root"
                 leg_local_dir = leg_pack_dir / "local"
                 leg_local_dir.mkdir(parents=True, exist_ok=True)
@@ -863,7 +1070,31 @@ class AuditWorkflowTests(unittest.TestCase):
                     data_root=custom_data,
                     registry_path=reg,
                 )
-                self.assertEqual(Path(re_leg["local_db"]), leg_local_dir / "local.db")
+                self.assertEqual(Path(re_leg["local_db"]), xdg / "xdg-custom-root" / "local.db")
+                subprocess.check_call(
+                    [
+                        re_leg["cli_path"],
+                        "override",
+                        "add",
+                        "--id",
+                        "cli-ov-2",
+                        "--title",
+                        "New CLI Override",
+                        "--supersedes",
+                        "skill:custom-scout",
+                        "--source-slug",
+                        "skill:custom-scout",
+                        "--relation",
+                        "override",
+                        "--body",
+                        "CLI body",
+                    ],
+                    env={**os.environ, **env_patch},
+                    stdout=subprocess.DEVNULL,
+                )
+                with sqlite3.connect(re_leg["local_db"]) as lc:
+                    ids = sorted(r[0] for r in lc.execute("SELECT id FROM local_entries WHERE active = 1").fetchall())
+                self.assertEqual(ids, ["cli-ov-2", "legacy-ov-1"])
 
                 # Uninstalled user pack without ~/.local/bin wrapper reports incomplete-install in status.py
                 st = plugin_status.collect_all(check_upstream=False)

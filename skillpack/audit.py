@@ -169,15 +169,8 @@ def _user_pack_local_dir(
     *,
     env_prefix: str | None = None,
     local_dir_name: str | None = None,
-    registry_path: Path | None = None,
-    explicit_home: bool = False,
 ) -> Path:
-    """Resolve user-pack local dir preserving registered DBs and matching engine.local_dir_path() precedence."""
-    if registry_path is not None:
-        existing = _lookup_registered_local_db(registry_path, pack_id)
-        if existing is not None and (existing.exists() or existing.parent.exists()):
-            return _abs_no_deref(existing.parent)
-
+    """Resolve canonical user-pack local directory matching engine.local_dir_path() precedence."""
     ep = (env_prefix or _env_prefix_for_pack(pack_id)).strip()
     if ep and ep != "OPINIONATED":
         env_dir = os.environ.get(f"{ep}_LOCAL_DIR", "").strip()
@@ -188,12 +181,85 @@ def _user_pack_local_dir(
     if shared_dir:
         return engine._safe_expanduser(shared_dir, "local directory")
 
-    dname = (local_dir_name or pack_id).strip()
-    if not explicit_home:
-        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-        if xdg:
-            return engine._safe_expanduser(xdg, "XDG_DATA_HOME") / dname
-    return home_dir / ".local" / "share" / dname
+    dname = engine._safe_local_dir_name((local_dir_name or pack_id).strip())
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = engine._safe_expanduser(xdg, "XDG_DATA_HOME") if xdg else (home_dir / ".local" / "share")
+    return base / dname
+
+
+def _migrate_legacy_local_db(
+    legacy_db: Path,
+    target_local_dir: Path,
+    up_db: Path,
+    reg_db: Path,
+    pack_cfg: dict,
+) -> None:
+    """Copy missing local_entries from a legacy registered local.db into the canonical local_dir/local.db."""
+    if not legacy_db.is_file() or legacy_db.is_symlink() or legacy_db.parent.is_symlink():
+        return
+    target_db = target_local_dir / "local.db"
+    try:
+        if target_db.exists() and legacy_db.resolve() == target_db.resolve():
+            return
+    except OSError:
+        return
+
+    src_conn = None
+    rows = []
+    try:
+        src_conn = sqlite3.connect(f"file:{legacy_db}?mode=ro", uri=True, timeout=2.0)
+        src_conn.row_factory = sqlite3.Row
+        cols = {r[1] for r in src_conn.execute("PRAGMA table_info(local_entries)").fetchall()}
+        if "id" in cols and "body" in cols:
+            rows = src_conn.execute(
+                "SELECT id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active "
+                "FROM local_entries ORDER BY rowid"
+            ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        if src_conn is not None:
+            src_conn.close()
+
+    if not rows:
+        return
+
+    with _scoped_engine_env(up_db, target_local_dir, reg_db):
+        with engine._local_lock(target_local_dir):
+            with engine._local_db_tx_locked(target_local_dir, meta=pack_cfg) as (conn, _):
+                for row in rows:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO local_entries "
+                        "(id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            row["id"],
+                            row["kind"],
+                            row["title"],
+                            row["summary"] or "",
+                            row["body"],
+                            row["tags"] or "[]",
+                            row["supersedes"] or "",
+                            row["source_slug"] or "",
+                            row["relation"] or "",
+                            row["created_at"],
+                            row["updated_at"],
+                            int(row["active"]),
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        engine._sync_fts_row_by_rowid(
+                            conn,
+                            None,
+                            cur.lastrowid,
+                            row["id"],
+                            row["title"],
+                            row["summary"] or "",
+                            row["supersedes"] or "",
+                            row["tags"] or "[]",
+                            row["body"],
+                            int(row["active"]),
+                        )
 
 
 def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -977,25 +1043,20 @@ def _collect_observed_skills(
     return collected, warnings
 
 
-def sync_observed_pack(
+def _prepare_observed_snapshot(
+    home: Path,
+    droot: Path,
+    reg: Path,
+    manifest_path: Path,
+    pack_dir: Path,
+    up_db: Path,
+    local_db: Path,
     *,
-    home_dir: Path | None = None,
-    data_root: Path | None = None,
-    registry_path: Path | None = None,
-    extra_roots: tuple[Path, ...] | list[Path] = (),
-    project_dir: Path | None = None,
-    os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
-    apply: bool = False,
-) -> dict:
-    """Mirror all observed skills into the headless installed-skills dual-DB pack."""
-    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
-
-    pack_dir = droot / "packs" / OBSERVED_PACK_ID
-    up_db = pack_dir / "upstream.db"
-    local_dir = pack_dir / "local"
-    local_db = local_dir / "local.db"
-    manifest_path = pack_dir / "snapshot-manifest.json"
-
+    extra_roots: tuple[Path, ...] | list[Path],
+    project_dir: Path | None,
+    os_stock_prefixes: tuple[str, ...],
+    apply: bool,
+) -> tuple[dict, list[dict], dict]:
     prev_snap, _, prev_canon_slugs = _load_snapshot_manifest(manifest_path)
 
     report = scan_installed_skills(
@@ -1049,118 +1110,170 @@ def sync_observed_pack(
             for item in collected
         ],
     }
+    return prev_snap, collected, result
+
+
+def sync_observed_pack(
+    *,
+    home_dir: Path | None = None,
+    data_root: Path | None = None,
+    registry_path: Path | None = None,
+    extra_roots: tuple[Path, ...] | list[Path] = (),
+    project_dir: Path | None = None,
+    os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
+    apply: bool = False,
+) -> dict:
+    """Mirror all observed skills into the headless installed-skills dual-DB pack."""
+    home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
+
+    pack_dir = droot / "packs" / OBSERVED_PACK_ID
+    up_db = pack_dir / "upstream.db"
+    local_dir = pack_dir / "local"
+    local_db = local_dir / "local.db"
+    manifest_path = pack_dir / "snapshot-manifest.json"
 
     if not apply:
+        _, _, result = _prepare_observed_snapshot(
+            home,
+            droot,
+            reg,
+            manifest_path,
+            pack_dir,
+            up_db,
+            local_db,
+            extra_roots=extra_roots,
+            project_dir=project_dir,
+            os_stock_prefixes=os_stock_prefixes,
+            apply=False,
+        )
         return result
 
     with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
         pass
-    pack_dir.mkdir(parents=True, exist_ok=True)
+    with engine._open_safe_dir_fd(pack_dir, label="observed pack directory", create=True, mode=0o700) as pack_dfd:
+        with engine._acquire_dir_lock(pack_dfd, pack_dir, ".sync.lock", label="observed sync lock"):
+            _, collected, result = _prepare_observed_snapshot(
+                home,
+                droot,
+                reg,
+                manifest_path,
+                pack_dir,
+                up_db,
+                local_db,
+                extra_roots=extra_roots,
+                project_dir=project_dir,
+                os_stock_prefixes=os_stock_prefixes,
+                apply=True,
+            )
 
-    pack_cfg = _observed_pack_config()
-    if collected:
-        pack_cfg["default_skill"] = collected[0]["slug"]
+            pack_cfg = _observed_pack_config()
+            if collected:
+                pack_cfg["default_skill"] = collected[0]["slug"]
 
-    work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=".stage-observed."))
-    stage = work_dir / "stage"
-    skills_stage = stage / "skills"
-    skills_stage.mkdir(parents=True)
-    for item in collected:
-        sdir = skills_stage / item["slug"]
-        sdir.mkdir()
-        for fn, content in item["docs"].items():
-            (sdir / fn).write_text(content, encoding="utf-8")
+            work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=".stage-observed."))
+            try:
+                stage = work_dir / "stage"
+                skills_stage = stage / "skills"
+                skills_stage.mkdir(parents=True)
+                for item in collected:
+                    sdir = skills_stage / item["slug"]
+                    sdir.mkdir()
+                    for fn, content in item["docs"].items():
+                        (sdir / fn).write_text(content, encoding="utf-8")
 
-    cats_path = stage / "categories.json"
-    cats_path.write_text(json.dumps({
-        TIER_VENDOR: "Vendor Built-In Skills",
-        TIER_OS_STOCK: "OS Stock Skills",
-        TIER_PLUGIN: "Plugin-Managed Skills",
-        TIER_USER: "User Standalone Skills",
-    }), encoding="utf-8")
+                cats_path = stage / "categories.json"
+                cats_path.write_text(json.dumps({
+                    TIER_VENDOR: "Vendor Built-In Skills",
+                    TIER_OS_STOCK: "OS Stock Skills",
+                    TIER_PLUGIN: "Plugin-Managed Skills",
+                    TIER_USER: "User Standalone Skills",
+                }), encoding="utf-8")
 
-    corpus_path = stage / "problems.jsonl"
-    corpus_path.write_text("", encoding="utf-8")
+                corpus_path = stage / "problems.jsonl"
+                corpus_path.write_text("", encoding="utf-8")
 
-    staged_up = stage / "upstream.db"
-    build_summary = build_upstream.build(
-        corpus_path,
-        cats_path,
-        staged_up,
-        skills_dirs=[skills_stage],
-        pack=pack_cfg,
-        product_version="1.0.0",
-        git_commit="",
-    )
-    _finalize_headless_upstream(staged_up)
+                staged_up = stage / "upstream.db"
+                build_summary = build_upstream.build(
+                    corpus_path,
+                    cats_path,
+                    staged_up,
+                    skills_dirs=[skills_stage],
+                    pack=pack_cfg,
+                    product_version="1.0.0",
+                    git_commit="",
+                )
+                _finalize_headless_upstream(staged_up)
 
-    meta_for_local = {
-        "pack_id": OBSERVED_PACK_ID,
-        "local_dir_name": OBSERVED_PACK_ID,
-    }
-    _ensure_local_db_initialized(staged_up, local_dir, reg, meta_for_local)
+                meta_for_local = {
+                    "pack_id": OBSERVED_PACK_ID,
+                    "local_dir_name": OBSERVED_PACK_ID,
+                }
+                _ensure_local_db_initialized(staged_up, local_dir, reg, meta_for_local)
 
-    snapshot_payload = {
-        "schema_version": AUDIT_SCHEMA_VERSION,
-        "synced_at": _now_utc_iso(),
-        "pack_id": OBSERVED_PACK_ID,
-        "upstream_db": str(up_db),
-        "skills": [
-            {
-                "slug": item["slug"],
-                "name": item["name"],
-                "tier": item["tier"],
-                "primary_tool": item["primary_tool"],
-                "resolved_dir": item["resolved_dir"],
-                "canonical_key": item["canonical_key"],
-                "description": item["description"],
-                "skill_md_sha256": item["skill_md_sha256"],
-                "file_hashes": item["file_hashes"],
-                "doc_map": {fn: item["docs"][fn] for fn in sorted(item["docs"])},
-            }
-            for item in collected
-        ],
-    }
-    snapshot_text = json.dumps(snapshot_payload, indent=2) + "\n"
+                snapshot_payload = {
+                    "schema_version": AUDIT_SCHEMA_VERSION,
+                    "synced_at": _now_utc_iso(),
+                    "pack_id": OBSERVED_PACK_ID,
+                    "upstream_db": str(up_db),
+                    "skills": [
+                        {
+                            "slug": item["slug"],
+                            "name": item["name"],
+                            "tier": item["tier"],
+                            "primary_tool": item["primary_tool"],
+                            "resolved_dir": item["resolved_dir"],
+                            "canonical_key": item["canonical_key"],
+                            "description": item["description"],
+                            "skill_md_sha256": item["skill_md_sha256"],
+                            "file_hashes": item["file_hashes"],
+                            "doc_map": {fn: item["docs"][fn] for fn in sorted(item["docs"])},
+                        }
+                        for item in collected
+                    ],
+                }
+                snapshot_text = json.dumps(snapshot_payload, indent=2) + "\n"
 
-    had_prev_up = up_db.exists() and not up_db.is_symlink()
-    prev_up_backup = work_dir / "prev-upstream.db"
-    if had_prev_up:
-        shutil.copy2(up_db, prev_up_backup)
+                had_prev_up = up_db.exists() and not up_db.is_symlink()
+                prev_up_backup = work_dir / "prev-upstream.db"
+                if had_prev_up:
+                    shutil.copy2(up_db, prev_up_backup)
 
-    had_prev_manifest = manifest_path.exists() and not manifest_path.is_symlink()
-    prev_manifest_text = manifest_path.read_text(encoding="utf-8") if had_prev_manifest else ""
+                had_prev_manifest = manifest_path.exists() and not manifest_path.is_symlink()
+                prev_manifest_text = manifest_path.read_text(encoding="utf-8") if had_prev_manifest else ""
+            except BaseException:
+                shutil.rmtree(work_dir, ignore_errors=True)
+                raise
 
-    try:
-        os.replace(staged_up, up_db)
-        _atomic_write_text(manifest_path, snapshot_text, mode=0o600)
-        _register_headless_pack(reg, OBSERVED_PACK_ID, OBSERVED_PACK_NAME, OBSERVED_PACK_DESC, up_db, local_db)
-    except BaseException:
-        rollback_ok = True
-        try:
-            if had_prev_up and prev_up_backup.exists():
-                os.replace(prev_up_backup, up_db)
-            elif not had_prev_up and (up_db.exists() or up_db.is_symlink()):
-                up_db.unlink()
-        except OSError:
-            rollback_ok = False
-        try:
-            if had_prev_manifest:
-                _atomic_write_text(manifest_path, prev_manifest_text, mode=0o600)
-            elif not had_prev_manifest and (manifest_path.exists() or manifest_path.is_symlink()):
-                manifest_path.unlink()
-        except OSError:
-            rollback_ok = False
-        if rollback_ok:
+            try:
+                os.replace(staged_up, up_db)
+                _atomic_write_text(manifest_path, snapshot_text, mode=0o600)
+                _register_headless_pack(reg, OBSERVED_PACK_ID, OBSERVED_PACK_NAME, OBSERVED_PACK_DESC, up_db, local_db)
+            except BaseException:
+                rollback_ok = True
+                try:
+                    if had_prev_up and prev_up_backup.exists():
+                        os.replace(prev_up_backup, up_db)
+                    elif not had_prev_up and (up_db.exists() or up_db.is_symlink()):
+                        up_db.unlink()
+                except OSError:
+                    rollback_ok = False
+                try:
+                    if had_prev_manifest:
+                        _atomic_write_text(manifest_path, prev_manifest_text, mode=0o600)
+                    elif not had_prev_manifest and (manifest_path.exists() or manifest_path.is_symlink()):
+                        manifest_path.unlink()
+                except OSError:
+                    rollback_ok = False
+                if rollback_ok:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                raise
+
             shutil.rmtree(work_dir, ignore_errors=True)
-        raise
-
-    shutil.rmtree(work_dir, ignore_errors=True)
-    build_summary["out"] = str(up_db)
-    build_summary["sha256"] = _sha256_bytes(up_db.read_bytes())
-    build_summary["size_bytes"] = up_db.stat().st_size
-    result["build_summary"] = build_summary
-    return result
+            build_summary["out"] = str(up_db)
+            build_summary["sha256"] = _sha256_bytes(up_db.read_bytes())
+            build_summary["size_bytes"] = up_db.stat().st_size
+            result["build_summary"] = build_summary
+            return result
 
 
 def _load_active_local_overrides(local_db: Path) -> list[dict]:
@@ -1382,7 +1495,10 @@ def _rebuild_user_pack(
     )
     up_db = rendered_dir / pack_cfg["skill_name"] / "data" / "upstream.db"
     cli_path = rendered_dir / pack_cfg["skill_name"] / "scripts" / pack_cfg["cli_name"]
+    prev_registered_local = _lookup_registered_local_db(reg_db, pack_cfg["pack_id"])
     local_db = _ensure_local_db_initialized(up_db, local_dir, reg_db, pack_cfg)
+    if prev_registered_local is not None:
+        _migrate_legacy_local_db(prev_registered_local, local_dir, up_db, reg_db, pack_cfg)
     engine.register_pack(
         pack_id=pack_cfg["pack_id"],
         name=pack_cfg["display_name"],
@@ -1424,8 +1540,6 @@ def init_user_pack(
         pack_id,
         env_prefix=_env_prefix_for_pack(pack_id),
         local_dir_name=pack_id,
-        registry_path=reg,
-        explicit_home=(home_dir is not None),
     )
 
     pack_dir = droot / "packs" / pack_id
@@ -1615,30 +1729,31 @@ def import_skill_to_pack(
         pack_id,
         env_prefix=pack_cfg.get("env_prefix"),
         local_dir_name=pack_cfg.get("local_dir_name"),
-        registry_path=reg,
-        explicit_home=(home_dir is not None),
     )
 
-    # Stage and store backups outside src_dir/skills, preserving staging if rollback fails.
+    # Stage new skill and snapshot rendered output BEFORE moving dest_skill_dir.
     work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=f".stage-import-{target_slug}."))
     staged_skill = work_dir / "new-skill"
-    staged_skill.mkdir()
-    for fn, text in docs.items():
-        (staged_skill / fn).write_text(text, encoding="utf-8")
-        os.chmod(staged_skill / fn, 0o644)
-
     backup_skill = work_dir / "prev-skill"
-    had_existing = dest_skill_dir.exists() or dest_skill_dir.is_symlink()
-    if had_existing:
-        os.replace(dest_skill_dir, backup_skill)
-
     rendered_dir = pack_dir / "rendered"
     backup_rendered = work_dir / "prev-rendered"
-    had_rendered = rendered_dir.exists()
-    if had_rendered:
-        shutil.copytree(rendered_dir, backup_rendered, symlinks=True)
+    try:
+        staged_skill.mkdir()
+        for fn, text in docs.items():
+            (staged_skill / fn).write_text(text, encoding="utf-8")
+            os.chmod(staged_skill / fn, 0o644)
+
+        had_existing = dest_skill_dir.exists() or dest_skill_dir.is_symlink()
+        had_rendered = rendered_dir.exists()
+        if had_rendered:
+            shutil.copytree(rendered_dir, backup_rendered, symlinks=True)
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
 
     try:
+        if had_existing:
+            os.replace(dest_skill_dir, backup_skill)
         os.replace(staged_skill, dest_skill_dir)
         if not pack_cfg.get("default_skill"):
             pack_cfg["default_skill"] = target_slug
@@ -1647,13 +1762,19 @@ def import_skill_to_pack(
     except BaseException:
         rollback_ok = True
         try:
-            if dest_skill_dir.exists() or dest_skill_dir.is_symlink():
+            if had_existing:
+                if backup_skill.exists() or backup_skill.is_symlink():
+                    if dest_skill_dir.exists() or dest_skill_dir.is_symlink():
+                        if dest_skill_dir.is_symlink() or dest_skill_dir.is_file():
+                            dest_skill_dir.unlink()
+                        else:
+                            shutil.rmtree(dest_skill_dir)
+                    os.replace(backup_skill, dest_skill_dir)
+            elif dest_skill_dir.exists() or dest_skill_dir.is_symlink():
                 if dest_skill_dir.is_symlink() or dest_skill_dir.is_file():
                     dest_skill_dir.unlink()
                 else:
                     shutil.rmtree(dest_skill_dir)
-            if had_existing and backup_skill.exists():
-                os.replace(backup_skill, dest_skill_dir)
         except OSError:
             rollback_ok = False
         try:
@@ -1746,6 +1867,7 @@ def plan_cleanup(
 
     displaceable: list[dict] = []
     skipped: list[dict] = []
+    planned_dests: list[Path] = []
     saved_fm_bytes = 0
     saved_total_bytes = 0
 
@@ -1790,11 +1912,26 @@ def plan_cleanup(
                     "reason": "live skill directory contains non-markdown files or skipped entries not imported",
                 })
                 continue
+            abs_entry = _abs_no_deref(loc["entry_path"])
+            norm_dest = Path(os.path.normpath(str(abs_entry)))
+            overlap = next(
+                (prev for prev in planned_dests if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest)),
+                None,
+            )
+            if overlap is not None:
+                skipped.append({
+                    "name": item["name"],
+                    "tier": loc["tier"],
+                    "entry_path": str(abs_entry),
+                    "reason": f"entry path overlaps another planned displacement ({overlap})",
+                })
+                continue
+            planned_dests.append(norm_dest)
             displaceable.append({
                 "name": item["name"],
                 "tier": loc["tier"],
                 "tool": loc["tool"],
-                "entry_path": str(_abs_no_deref(loc["entry_path"])),
+                "entry_path": str(abs_entry),
                 "is_symlink": loc["is_symlink"],
                 "symlink_target": loc["symlink_target"],
                 "imported_pack_id": tree_match["pack_id"],
@@ -1876,24 +2013,15 @@ def apply_cleanup(
     if not apply:
         return {"apply": False, **plan}
 
-    displaced_root = droot / "displaced"
-    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
-        pass
-    with engine._open_safe_dir_fd(displaced_root, label="displaced directory", create=True, mode=0o700):
-        pass
-
-    slug_suffix = pack_id or "all"
-    batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}"
-    suffix_idx = 1
-    while batch_dir.exists():
-        batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}-{suffix_idx}"
-        suffix_idx += 1
-    batch_dir.mkdir(mode=0o700)
-    manifest_path = batch_dir / "manifest.json"
-
     planned_records: list[dict] = []
+    seen_dests: list[Path] = []
     for idx, item in enumerate(plan["displaceable"]):
         src = _abs_no_deref(item["entry_path"])
+        norm_dest = Path(os.path.normpath(str(src)))
+        for prev in seen_dests:
+            if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest):
+                raise ValueError(f"conflicting overlapping entry_path in cleanup plan: {src}")
+        seen_dests.append(norm_dest)
         if not (src.exists() or src.is_symlink()):
             continue
         if item["is_symlink"]:
@@ -1913,6 +2041,21 @@ def apply_cleanup(
                 "kind": "directory",
                 "backup_rel": bname,
             })
+
+    displaced_root = droot / "displaced"
+    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
+        pass
+    with engine._open_safe_dir_fd(displaced_root, label="displaced directory", create=True, mode=0o700):
+        pass
+
+    slug_suffix = pack_id or "all"
+    batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}"
+    suffix_idx = 1
+    while batch_dir.exists():
+        batch_dir = displaced_root / f"{_now_stamp()}-{_slug_part(slug_suffix)}-{suffix_idx}"
+        suffix_idx += 1
+    batch_dir.mkdir(mode=0o700)
+    manifest_path = batch_dir / "manifest.json"
 
     # Write in-progress recovery manifest BEFORE mutating any skill entry, and rollback on failure.
     _atomic_write_text(
