@@ -713,14 +713,17 @@ class AuditWorkflowTests(unittest.TestCase):
             self.assertEqual(os.readlink(home / ".agents" / "skills" / "omarchy-helper"), str(ctx["stock_skill"]))
             self.assertEqual(list(displaced_root.iterdir()), [])
 
-            # F10a: overlapping destinations (--extra-root outer vs ~/.agents/skills/outer/inner) skipped safely;
-            # restore_cleanup rejects overlapping records and symlinked backup_rel
+            # F10a: overlapping destinations (lexical AND symlinked-parent --extra-root alias -> outer)
+            # plan_cleanup, apply_cleanup, and restore_cleanup keep batch restorable without dangling alias
             outer_skill = _write_skill(home / ".agents" / "skills", "outer-pkg", desc="Outer.")
             inner_skill = _write_skill(outer_skill, "inner-pkg", desc="Inner.")
+            alias_outer = home / "alias-outer"
+            alias_outer.symlink_to(outer_skill)
             audit.init_user_pack("p-overlap", home_dir=home, data_root=droot, registry_path=reg)
             audit.import_skill_to_pack(outer_skill, "p-overlap", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
             audit.import_skill_to_pack(inner_skill, "p-overlap", skip_scout=True, apply=True, home_dir=home, data_root=droot, registry_path=reg)
-            ov_plan = audit.plan_cleanup(
+
+            ov_lex_plan = audit.plan_cleanup(
                 pack_id="p-overlap",
                 home_dir=home,
                 data_root=droot,
@@ -728,9 +731,28 @@ class AuditWorkflowTests(unittest.TestCase):
                 extra_roots=(outer_skill,),
                 os_stock_prefixes=ctx["stock_prefixes"],
             )
-            self.assertEqual(len(ov_plan["displaceable"]), 1)
-            self.assertTrue(any("overlaps" in s["reason"] for s in ov_plan["skipped"]))
+            self.assertEqual(len(ov_lex_plan["displaceable"]), 1)
+            self.assertTrue(any("overlaps" in s["reason"] for s in ov_lex_plan["skipped"]))
+
+            ov_sym_app = audit.apply_cleanup(
+                pack_id="p-overlap",
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                extra_roots=(alias_outer,),
+                os_stock_prefixes=ctx["stock_prefixes"],
+            )
+            self.assertEqual(ov_sym_app["displaced_count"], 1)
+            self.assertTrue(any("overlaps" in s["reason"] for s in ov_sym_app["skipped"]))
+            ov_restored = audit.restore_cleanup(ov_sym_app["manifest_path"])
+            self.assertEqual(ov_restored["restored_count"], 1)
+            self.assertTrue((outer_skill / "SKILL.md").is_file())
+            self.assertTrue((inner_skill / "SKILL.md").is_file())
+            alias_outer.unlink()
             shutil.rmtree(outer_skill)
+            self.assertEqual(list(displaced_root.iterdir()), [Path(ov_sym_app["batch_dir"])])
+            shutil.rmtree(ov_sym_app["batch_dir"])
             self.assertEqual(list(displaced_root.iterdir()), [])
 
             # F10: relative home_dir normalizes manifest entry_path to abs and restores from a different cwd
@@ -965,8 +987,20 @@ class AuditWorkflowTests(unittest.TestCase):
                 self.assertEqual(Path(sync["manifest_path"]).read_text(encoding="utf-8"), snap1_manifest)
                 shutil.rmtree(home / ".agents" / "skills" / "drift-added")
 
-                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock so upstream.db matches manifest
+                # F15b: concurrent sync_observed_pack calls serialize via per-pack lock (controlled interleaving + distinct snapshots)
+                real_build = audit.build_upstream.build
+                a_entered = threading.Event()
+                allow_a_finish = threading.Event()
+                build_calls = {"count": 0}
                 conc_errors: list[BaseException] = []
+
+                def gated_build(*args, **kwargs):
+                    build_calls["count"] += 1
+                    if build_calls["count"] == 1:
+                        a_entered.set()
+                        if not allow_a_finish.wait(timeout=15):
+                            raise TimeoutError("timed out waiting for thread A gate")
+                    return real_build(*args, **kwargs)
 
                 def worker_sync():
                     try:
@@ -974,18 +1008,31 @@ class AuditWorkflowTests(unittest.TestCase):
                     except BaseException as exc:  # pragma: no cover
                         conc_errors.append(exc)
 
-                t1 = threading.Thread(target=worker_sync)
-                t2 = threading.Thread(target=worker_sync)
-                t1.start()
-                t2.start()
-                t1.join(timeout=30)
-                t2.join(timeout=30)
+                with mock.patch("skillpack.audit.build_upstream.build", side_effect=gated_build):
+                    t1 = threading.Thread(target=worker_sync)
+                    t1.start()
+                    self.assertTrue(a_entered.wait(timeout=15))
+                    # While t1 holds .sync.lock, add sync-b-skill and start t2; t2 must block before build_upstream.build
+                    _write_skill(home / ".agents" / "skills", "sync-b-skill", desc="Added before t2.")
+                    t2 = threading.Thread(target=worker_sync)
+                    t2.start()
+                    a_entered.wait(timeout=0.08)
+                    self.assertEqual(build_calls["count"], 1)
+                    allow_a_finish.set()
+                    t1.join(timeout=30)
+                    t2.join(timeout=30)
+
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(build_calls["count"], 2)
                 self.assertEqual(conc_errors, [])
                 final_snap = json.loads(Path(sync["manifest_path"]).read_text(encoding="utf-8"))
                 snap_slugs = sorted(sk["slug"] for sk in final_snap["skills"])
+                self.assertTrue(any("sync-b-skill" in s for s in snap_slugs))
                 with sqlite3.connect(sync["upstream_db"]) as ucon:
                     db_slugs = sorted(r[0] for r in ucon.execute("SELECT name FROM skills").fetchall())
                 self.assertEqual(db_slugs, snap_slugs)
+                shutil.rmtree(home / ".agents" / "skills" / "sync-b-skill")
 
                 # F4: user pack created with omitted data_root writes local.db to $XDG_DATA_HOME/<pack_id>/local.db,
                 # and explicit home_dir=home still honors XDG_DATA_HOME matching engine.local_dir_path()
@@ -1033,35 +1080,37 @@ class AuditWorkflowTests(unittest.TestCase):
                 noenv_pack = audit.init_user_pack("xdg-custom-root", data_root=custom_data, registry_path=reg)
                 self.assertEqual(Path(noenv_pack["local_db"]), xdg / "xdg-custom-root" / "local.db")
 
-                # Add a legacy override into packs/xdg-custom-root/local/local.db and register legacy path;
-                # reimport migrates legacy overrides into canonical CLI local.db AND CLI writes to the exact registered DB
-                subprocess.check_call(
-                    [
-                        noenv_pack["cli_path"],
-                        "override",
-                        "add",
-                        "--id",
-                        "legacy-ov-1",
-                        "--title",
-                        "Legacy Override",
-                        "--supersedes",
-                        "skill:custom-scout",
-                        "--source-slug",
-                        "skill:custom-scout",
-                        "--relation",
-                        "override",
-                        "--body",
-                        "Legacy body",
-                    ],
-                    env={**os.environ, **env_patch},
-                    stdout=subprocess.DEVNULL,
-                )
+                # Populate legacy-schema DB (without source_slug and relation columns) inside packs/xdg-custom-root/local/local.db;
+                # reimport migrates all entries + FTS5 into canonical CLI local.db AND updates registry.db read-back
                 leg_pack_dir = custom_data / "packs" / "xdg-custom-root"
                 leg_local_dir = leg_pack_dir / "local"
                 leg_local_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(noenv_pack["local_db"], str(leg_local_dir / "local.db"))
+                leg_db_path = leg_local_dir / "local.db"
+                Path(noenv_pack["local_db"]).unlink()
+                with sqlite3.connect(leg_db_path) as legc:
+                    legc.execute(
+                        """CREATE TABLE local_entries (
+                            id TEXT PRIMARY KEY,
+                            kind TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            summary TEXT,
+                            body TEXT NOT NULL,
+                            tags TEXT,
+                            supersedes TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            active INTEGER NOT NULL DEFAULT 1
+                        )"""
+                    )
+                    legc.execute(
+                        "INSERT INTO local_entries (id, kind, title, summary, body, tags, supersedes, created_at, updated_at, active) "
+                        "VALUES ('legacy-old-1', 'override', 'Legacy Pre-Relation Override', 'Legacy sum', "
+                        "'Body with LegacySearchToken', '[\"legacy\"]', 'skill:custom-scout', "
+                        "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)"
+                    )
                 with sqlite3.connect(reg) as rc:
-                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(leg_local_dir / "local.db"), "xdg-custom-root"))
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(leg_db_path), "xdg-custom-root"))
+
                 re_leg = audit.import_skill_to_pack(
                     ctx["user_skill"],
                     "xdg-custom-root",
@@ -1070,7 +1119,25 @@ class AuditWorkflowTests(unittest.TestCase):
                     data_root=custom_data,
                     registry_path=reg,
                 )
-                self.assertEqual(Path(re_leg["local_db"]), xdg / "xdg-custom-root" / "local.db")
+                canonical_db = xdg / "xdg-custom-root" / "local.db"
+                self.assertEqual(Path(re_leg["local_db"]), canonical_db)
+                with sqlite3.connect(reg) as rc:
+                    reg_row = rc.execute("SELECT local_db FROM packs WHERE id = 'xdg-custom-root'").fetchone()
+                self.assertEqual(Path(reg_row[0]), canonical_db)
+                with sqlite3.connect(canonical_db) as lc:
+                    fts_hits = [
+                        r[0]
+                        for r in lc.execute("SELECT entry_id FROM local_fts WHERE local_fts MATCH 'LegacySearchToken'").fetchall()
+                    ]
+                self.assertEqual(fts_hits, ["legacy-old-1"])
+
+                cli_list_before = subprocess.check_output(
+                    [re_leg["cli_path"], "override", "list"],
+                    env={**os.environ, **env_patch},
+                    text=True,
+                )
+                self.assertIn("legacy-old-1", cli_list_before)
+
                 subprocess.check_call(
                     [
                         re_leg["cli_path"],
@@ -1094,7 +1161,45 @@ class AuditWorkflowTests(unittest.TestCase):
                 )
                 with sqlite3.connect(re_leg["local_db"]) as lc:
                     ids = sorted(r[0] for r in lc.execute("SELECT id FROM local_entries WHERE active = 1").fetchall())
-                self.assertEqual(ids, ["cli-ov-2", "legacy-ov-1"])
+                self.assertEqual(ids, ["cli-ov-2", "legacy-old-1"])
+
+                # Unreadable/corrupt registered legacy local.db must abort registration rather than silently orphaning overrides
+                corrupt_dir = custom_data / "corrupt-legacy"
+                corrupt_dir.mkdir(parents=True, exist_ok=True)
+                corrupt_db = corrupt_dir / "local.db"
+                corrupt_db.write_bytes(b"not a valid sqlite file")
+                with sqlite3.connect(reg) as rc:
+                    rc.execute("UPDATE packs SET local_db = ? WHERE id = ?", (str(corrupt_db), "xdg-custom-root"))
+                with self.assertRaises(RuntimeError):
+                    audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "xdg-custom-root",
+                        skip_scout=True,
+                        apply=True,
+                        data_root=custom_data,
+                        registry_path=reg,
+                    )
+                with sqlite3.connect(reg) as rc:
+                    still_reg = rc.execute("SELECT local_db FROM packs WHERE id = 'xdg-custom-root'").fetchone()[0]
+                self.assertEqual(Path(still_reg), corrupt_db)
+
+                # Omitted env_prefix in pack.json falls back to derive_env_prefix(cli_name) matching render_pack.py
+                demo_pack = audit.init_user_pack("demo", data_root=custom_data, registry_path=reg)
+                demo_pj = Path(demo_pack["source_dir"]) / "pack.json"
+                demo_cfg = json.loads(demo_pj.read_text(encoding="utf-8"))
+                demo_cfg.pop("env_prefix", None)
+                demo_pj.write_text(json.dumps(demo_cfg, indent=2) + "\n", encoding="utf-8")
+                chosen_demo_dir = root / "chosen-demo-local"
+                with mock.patch.dict(os.environ, {"DEMO_CLI_LOCAL_DIR": str(chosen_demo_dir)}, clear=False):
+                    demo_imp = audit.import_skill_to_pack(
+                        ctx["user_skill"],
+                        "demo",
+                        skip_scout=True,
+                        apply=True,
+                        data_root=custom_data,
+                        registry_path=reg,
+                    )
+                    self.assertEqual(Path(demo_imp["local_db"]), chosen_demo_dir / "local.db")
 
                 # Uninstalled user pack without ~/.local/bin wrapper reports incomplete-install in status.py
                 st = plugin_status.collect_all(check_upstream=False)

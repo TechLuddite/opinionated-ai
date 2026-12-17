@@ -167,11 +167,21 @@ def _user_pack_local_dir(
     home_dir: Path,
     pack_id: str,
     *,
+    pack_cfg: dict | None = None,
     env_prefix: str | None = None,
     local_dir_name: str | None = None,
 ) -> Path:
-    """Resolve canonical user-pack local directory matching engine.local_dir_path() precedence."""
-    ep = (env_prefix or _env_prefix_for_pack(pack_id)).strip()
+    """Resolve canonical user-pack local directory matching render_pack.py and engine.local_dir_path()."""
+    cfg = pack_cfg or {}
+    if env_prefix:
+        ep = env_prefix.strip()
+    elif cfg.get("env_prefix"):
+        ep = str(cfg["env_prefix"]).strip()
+    elif cfg.get("cli_name"):
+        ep = build_upstream.derive_env_prefix(str(cfg["cli_name"]))
+    else:
+        ep = _env_prefix_for_pack(pack_id)
+
     if ep and ep != "OPINIONATED":
         env_dir = os.environ.get(f"{ep}_LOCAL_DIR", "").strip()
         if env_dir:
@@ -181,7 +191,13 @@ def _user_pack_local_dir(
     if shared_dir:
         return engine._safe_expanduser(shared_dir, "local directory")
 
-    dname = engine._safe_local_dir_name((local_dir_name or pack_id).strip())
+    raw_dir = (
+        local_dir_name
+        or cfg.get("local_dir_name")
+        or cfg.get("skill_name")
+        or pack_id
+    )
+    dname = engine._safe_local_dir_name(str(raw_dir).strip())
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
     base = engine._safe_expanduser(xdg, "XDG_DATA_HOME") if xdg else (home_dir / ".local" / "share")
     return base / dname
@@ -194,14 +210,16 @@ def _migrate_legacy_local_db(
     reg_db: Path,
     pack_cfg: dict,
 ) -> None:
-    """Copy missing local_entries from a legacy registered local.db into the canonical local_dir/local.db."""
-    if not legacy_db.is_file() or legacy_db.is_symlink() or legacy_db.parent.is_symlink():
+    """Migrate missing local_entries (including legacy pre-source_slug schemas) into canonical local.db."""
+    if legacy_db.is_symlink() or legacy_db.parent.is_symlink():
+        raise RuntimeError(f"refusing symlinked legacy local.db path: {legacy_db}")
+    if not legacy_db.exists():
         return
+    if not legacy_db.is_file():
+        raise RuntimeError(f"legacy local.db is not a regular file: {legacy_db}")
+
     target_db = target_local_dir / "local.db"
-    try:
-        if target_db.exists() and legacy_db.resolve() == target_db.resolve():
-            return
-    except OSError:
+    if target_db.exists() and legacy_db.resolve() == target_db.resolve():
         return
 
     src_conn = None
@@ -209,14 +227,34 @@ def _migrate_legacy_local_db(
     try:
         src_conn = sqlite3.connect(f"file:{legacy_db}?mode=ro", uri=True, timeout=2.0)
         src_conn.row_factory = sqlite3.Row
+        has_table = src_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_entries'"
+        ).fetchone()
+        if not has_table:
+            return
         cols = {r[1] for r in src_conn.execute("PRAGMA table_info(local_entries)").fetchall()}
-        if "id" in cols and "body" in cols:
-            rows = src_conn.execute(
-                "SELECT id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active "
-                "FROM local_entries ORDER BY rowid"
-            ).fetchall()
-    except sqlite3.Error:
-        rows = []
+        if not {"id", "kind", "title", "body"} <= cols:
+            raise RuntimeError(f"unsupported legacy local_entries schema in {legacy_db}: missing required columns")
+        summary_expr = "COALESCE(summary, '')" if "summary" in cols else "''"
+        tags_expr = "COALESCE(tags, '[]')" if "tags" in cols else "'[]'"
+        sup_expr = "COALESCE(supersedes, '')" if "supersedes" in cols else "''"
+        ss_expr = "COALESCE(source_slug, '')" if "source_slug" in cols else "''"
+        rel_expr = (
+            "CASE WHEN relation IN ('', 'override', 'clone', 'note') THEN relation ELSE '' END"
+            if "relation" in cols
+            else "''"
+        )
+        created_expr = "COALESCE(created_at, '')" if "created_at" in cols else "''"
+        updated_expr = "COALESCE(updated_at, '')" if "updated_at" in cols else "''"
+        active_expr = "COALESCE(active, 1)" if "active" in cols else "1"
+        rows = src_conn.execute(
+            f"SELECT id, kind, title, {summary_expr} AS summary, body, {tags_expr} AS tags, "
+            f"{sup_expr} AS supersedes, {ss_expr} AS source_slug, {rel_expr} AS relation, "
+            f"{created_expr} AS created_at, {updated_expr} AS updated_at, {active_expr} AS active "
+            "FROM local_entries ORDER BY rowid"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"failed reading legacy local.db ({legacy_db}) for migration: {exc}") from exc
     finally:
         if src_conn is not None:
             src_conn.close()
@@ -224,10 +262,13 @@ def _migrate_legacy_local_db(
     if not rows:
         return
 
+    now_iso = _now_utc_iso()
     with _scoped_engine_env(up_db, target_local_dir, reg_db):
         with engine._local_lock(target_local_dir):
             with engine._local_db_tx_locked(target_local_dir, meta=pack_cfg) as (conn, _):
                 for row in rows:
+                    created_at = row["created_at"] or now_iso
+                    updated_at = row["updated_at"] or created_at
                     cur = conn.execute(
                         "INSERT OR IGNORE INTO local_entries "
                         "(id, kind, title, summary, body, tags, supersedes, source_slug, relation, created_at, updated_at, active) "
@@ -236,14 +277,14 @@ def _migrate_legacy_local_db(
                             row["id"],
                             row["kind"],
                             row["title"],
-                            row["summary"] or "",
+                            row["summary"],
                             row["body"],
-                            row["tags"] or "[]",
-                            row["supersedes"] or "",
-                            row["source_slug"] or "",
-                            row["relation"] or "",
-                            row["created_at"],
-                            row["updated_at"],
+                            row["tags"],
+                            row["supersedes"],
+                            row["source_slug"],
+                            row["relation"],
+                            created_at,
+                            updated_at,
                             int(row["active"]),
                         ),
                     )
@@ -254,9 +295,9 @@ def _migrate_legacy_local_db(
                             cur.lastrowid,
                             row["id"],
                             row["title"],
-                            row["summary"] or "",
-                            row["supersedes"] or "",
-                            row["tags"] or "[]",
+                            row["summary"],
+                            row["supersedes"],
+                            row["tags"],
                             row["body"],
                             int(row["active"]),
                         )
@@ -1535,24 +1576,12 @@ def init_user_pack(
         raise ValueError(f"pack_id {OBSERVED_PACK_ID!r} is reserved for the observed mirror pack")
 
     home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
-    local_dir = _user_pack_local_dir(
-        home,
-        pack_id,
-        env_prefix=_env_prefix_for_pack(pack_id),
-        local_dir_name=pack_id,
-    )
 
     pack_dir = droot / "packs" / pack_id
     src_dir = pack_dir / "source"
     skills_dir = src_dir / "skills"
     if (src_dir / "pack.json").exists():
         raise FileExistsError(f"pack {pack_id!r} already exists at {pack_dir}")
-
-    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
-        pass
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
-        pass
 
     display_name = (name or f"Custom Pack: {pack_id}").strip()
     desc = (description or f"User-managed Opinionated AI pack ({pack_id}).").strip()
@@ -1578,6 +1607,14 @@ def init_user_pack(
         "routers": [],
     }
     build_upstream.validate_pack(pack_cfg)
+    local_dir = _user_pack_local_dir(home, pack_id, pack_cfg=pack_cfg)
+
+    with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
+        pass
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
+        pass
+
     _atomic_write_text(src_dir / "pack.json", json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
     _atomic_write_text(src_dir / "categories.json", json.dumps({"general": "General"}, indent=2) + "\n", mode=0o644)
     _atomic_write_text(src_dir / "problems.jsonl", "", mode=0o644)
@@ -1724,12 +1761,7 @@ def import_skill_to_pack(
 
     prev_pack_json_text = pack_json.read_text(encoding="utf-8")
     pack_cfg = json.loads(prev_pack_json_text)
-    local_dir = _user_pack_local_dir(
-        home,
-        pack_id,
-        env_prefix=pack_cfg.get("env_prefix"),
-        local_dir_name=pack_cfg.get("local_dir_name"),
-    )
+    local_dir = _user_pack_local_dir(home, pack_id, pack_cfg=pack_cfg)
 
     # Stage new skill and snapshot rendered output BEFORE moving dest_skill_dir.
     work_dir = Path(tempfile.mkdtemp(dir=pack_dir, prefix=f".stage-import-{target_slug}."))
@@ -1834,6 +1866,26 @@ def _find_imported_skill_trees(droot: Path, pack_id: str | None) -> list[dict]:
     return out
 
 
+def _entry_overlap_keys(raw_path: Path | str) -> list[Path]:
+    """Return both lexical and canonical-parent-plus-leaf keys for overlap detection."""
+    p = _abs_no_deref(raw_path)
+    lex = Path(os.path.normpath(str(p)))
+    try:
+        canon_parent = p.parent.resolve()
+    except OSError:
+        canon_parent = Path(os.path.normpath(str(p.parent)))
+    canon_entry = Path(os.path.normpath(str(canon_parent / p.name)))
+    return [lex] if canon_entry == lex else [lex, canon_entry]
+
+
+def _find_overlapping_path(keys: list[Path], seen_keys: list[Path]) -> Path | None:
+    for cand in keys:
+        for prev in seen_keys:
+            if cand == prev or cand.is_relative_to(prev) or prev.is_relative_to(cand):
+                return prev
+    return None
+
+
 def plan_cleanup(
     *,
     pack_id: str | None = None,
@@ -1913,11 +1965,8 @@ def plan_cleanup(
                 })
                 continue
             abs_entry = _abs_no_deref(loc["entry_path"])
-            norm_dest = Path(os.path.normpath(str(abs_entry)))
-            overlap = next(
-                (prev for prev in planned_dests if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest)),
-                None,
-            )
+            entry_keys = _entry_overlap_keys(abs_entry)
+            overlap = _find_overlapping_path(entry_keys, planned_dests)
             if overlap is not None:
                 skipped.append({
                     "name": item["name"],
@@ -1926,7 +1975,7 @@ def plan_cleanup(
                     "reason": f"entry path overlaps another planned displacement ({overlap})",
                 })
                 continue
-            planned_dests.append(norm_dest)
+            planned_dests.extend(entry_keys)
             displaceable.append({
                 "name": item["name"],
                 "tier": loc["tier"],
@@ -2017,11 +2066,11 @@ def apply_cleanup(
     seen_dests: list[Path] = []
     for idx, item in enumerate(plan["displaceable"]):
         src = _abs_no_deref(item["entry_path"])
-        norm_dest = Path(os.path.normpath(str(src)))
-        for prev in seen_dests:
-            if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest):
-                raise ValueError(f"conflicting overlapping entry_path in cleanup plan: {src}")
-        seen_dests.append(norm_dest)
+        src_keys = _entry_overlap_keys(src)
+        overlap = _find_overlapping_path(src_keys, seen_dests)
+        if overlap is not None:
+            raise ValueError(f"conflicting overlapping entry_path in cleanup plan: {src} vs {overlap}")
+        seen_dests.extend(src_keys)
         if not (src.exists() or src.is_symlink()):
             continue
         if item["is_symlink"]:
@@ -2149,11 +2198,11 @@ def restore_cleanup(
         if not os.path.isabs(raw_dest):
             raise ValueError(f"refusing relative entry_path in manifest: {raw_dest!r}")
         dest = Path(raw_dest)
-        norm_dest = Path(os.path.normpath(raw_dest))
-        for prev in seen_dests:
-            if norm_dest == prev or norm_dest.is_relative_to(prev) or prev.is_relative_to(norm_dest):
-                raise ValueError(f"conflicting duplicate/overlapping entry_path in manifest: {raw_dest!r}")
-        seen_dests.append(norm_dest)
+        dest_keys = _entry_overlap_keys(raw_dest)
+        overlap = _find_overlapping_path(dest_keys, seen_dests)
+        if overlap is not None:
+            raise ValueError(f"conflicting duplicate/overlapping entry_path in manifest: {raw_dest!r} vs {overlap}")
+        seen_dests.extend(dest_keys)
 
         kind = rec.get("kind")
         if kind == "symlink":
