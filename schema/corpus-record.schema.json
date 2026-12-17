@@ -1,0 +1,76 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "Corpus record",
+ "description": "One published troubleshooting record in problems.jsonl, consumed by skillpack/build_upstream.py to populate upstream.db. Regex patterns target the Python re and ECMA-262 compatible subset. Full RFC 4291 IPv6 literal syntax and urlsplit host/netloc checks are enforced by skillpack/build_upstream.py.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": ["slug", "symptom", "fix", "audit_status"],
+ "properties": {
+  "slug": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff\\s]+$(?!\\n)"},
+  "title": {"type": ["string", "null"], "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)"},
+  "category": {"type": ["string", "null"], "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)"},
+  "symptom": {
+   "type": "string",
+   "minLength": 1,
+   "pattern": "[^\\s\\ufeff\\u0085\\u001c-\\u001f]",
+   "not": {"pattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]|\\r(?!\\n)"}
+  },
+  "cause": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "fix": {
+   "type": "string",
+   "minLength": 1,
+   "pattern": "[^\\s\\ufeff\\u0085\\u001c-\\u001f]",
+   "not": {"pattern": "[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]|\\r(?!\\n)"}
+  },
+  "verify": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "verification": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "applies_to": {
+   "type": ["array", "string", "null"],
+   "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)",
+   "items": {"type": "string", "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)"}
+  },
+  "applicability": {
+   "type": ["array", "string", "null"],
+   "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)",
+   "items": {"type": "string", "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)"}
+  },
+  "severity": {"enum": ["critical", "high", "medium", "low", null]},
+  "frequency": {"enum": ["very-common", "common", "occasional", "rare", null]},
+  "danger": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "audit_status": {"enum": ["ok", "corrected", "unaudited", "gapfill-unaudited"]},
+  "audit_confidence": {"enum": ["high", "medium", "low", null]},
+  "audit_note": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "cause_reconciled": {"type": ["string", "null"], "pattern": "^(?:[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\r]|\\r\\n)*$(?!\\n)"},
+  "checked_against": {"type": ["string", "null"], "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$(?!\\n)"},
+  "sources": {
+   "type": ["array", "null"],
+   "items": {
+    "type": "string",
+    "pattern": "^https?://(?:\\[[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]+\\]|[^\\s/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff?#@:\\[\\]]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[0-5][0-9]{4}|[0-9]{1,4}))?(?:/[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff?#]*)?(?:\\?[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff#]*)?(?:#[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff]*)?$(?!\\n)"
+   }
+  }
+ },
+ "allOf": [
+  {
+   "if": {
+    "properties": {
+     "audit_status": {"enum": ["ok", "corrected"]}
+    },
+    "required": ["audit_status"]
+   },
+   "then": {
+    "required": ["sources"],
+    "properties": {
+     "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+       "type": "string",
+       "pattern": "^https?://(?:\\[[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]+\\]|[^\\s/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff?#@:\\[\\]]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[0-5][0-9]{4}|[0-9]{1,4}))?(?:/[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff?#]*)?(?:\\?[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff#]*)?(?:#[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff]*)?$(?!\\n)"
+      }
+     }
+    }
+   }
+  }
+ ]
+}

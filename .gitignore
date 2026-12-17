@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.db
+*.db.tmp
+.*.db.*.tmp
+.stage-upstream.*.db
+*-journal
+*-wal
+*-shm
+app/build/
