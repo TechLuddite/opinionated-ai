@@ -7959,8 +7959,7 @@ private slots:
             const QString createdIdent = b.lastCreatedLocalDbIdentity();
             QVERIFY(!createdIdent.isEmpty());
 
-            // Replace loc with an unmigrated 10-column legacy DB (distinct inode) before retrying with createdIdent.
-            QVERIFY(QFile::remove(loc));
+            // Create swapTmp before removing loc so filesystems that immediately reuse unlinked inodes give it a distinct inode.
             const QString swapTmp = loc + ".swap";
             {
                 const QString cname = "seed_swap_r26_f119";
@@ -7981,8 +7980,14 @@ private slots:
                 }
                 QSqlDatabase::removeDatabase(cname);
             }
-            QVERIFY(QFile::rename(swapTmp, loc));
+            QCOMPARE(std::rename(QFile::encodeName(swapTmp).constData(), QFile::encodeName(loc).constData()), 0);
             QVERIFY(QFile::setPermissions(loc, QFile::ReadOwner | QFile::WriteOwner));
+            struct stat stSwapped {};
+            QCOMPARE(::stat(QFile::encodeName(loc).constData(), &stSwapped), 0);
+            const QString swappedIdent = QStringLiteral("%1:%2")
+                .arg(static_cast<quint64>(stSwapped.st_dev))
+                .arg(static_cast<quint64>(stSwapped.st_ino));
+            QVERIFY(swappedIdent != createdIdent);
 
             const QString retryId = b.saveLocalEntryForPack(
                 "p26r", up, loc, "first-f119", "device", "Title", "Sum", "Body", "tags",
