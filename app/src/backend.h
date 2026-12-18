@@ -53,6 +53,18 @@ class Backend : public QObject {
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
 
+    // Installed-skill audit, observed mirror, import, and reversible cleanup state
+    Q_PROPERTY(bool auditBusy READ auditBusy NOTIFY auditBusyChanged)
+    Q_PROPERTY(QString auditBusyAction READ auditBusyAction NOTIFY auditBusyChanged)
+    Q_PROPERTY(QVariantMap auditReport READ auditReport NOTIFY auditChanged)
+    Q_PROPERTY(QString auditError READ auditError NOTIFY auditChanged)
+    Q_PROPERTY(QVariantMap observedDiff READ observedDiff NOTIFY observedDiffChanged)
+    Q_PROPERTY(QVariantMap importPreview READ importPreview NOTIFY importPreviewChanged)
+    Q_PROPERTY(QVariantMap cleanupPlan READ cleanupPlan NOTIFY cleanupPlanChanged)
+    Q_PROPERTY(QString lastCleanupManifest READ lastCleanupManifest NOTIFY cleanupPlanChanged)
+    Q_PROPERTY(QVariantList userEditablePacks READ userEditablePacks NOTIFY packsChanged)
+    Q_PROPERTY(bool observedPackRegistered READ observedPackRegistered NOTIFY packsChanged)
+
 public:
     explicit Backend(const QString &registryPath = {}, QObject *parent = nullptr, bool autoDiscover = true,
                      const QString &initialPackId = {});
@@ -162,6 +174,36 @@ public:
     Q_INVOKABLE void copyToClipboard(const QString &text);
     Q_INVOKABLE QString renderMarkdown(const QString &source, const QVariantMap &palette) const;
     Q_INVOKABLE QString renderAssetBody(const QString &body, const QString &pathOrTitle, const QVariantMap &palette) const;
+    Q_INVOKABLE QString renderDiff(const QString &diffText, const QVariantMap &palette) const;
+
+    // Installed-skill audit, observed mirror, import, and reversible cleanup
+    bool auditBusy() const { return m_auditBusy; }
+    QString auditBusyAction() const { return m_auditBusyAction; }
+    QVariantMap auditReport() const { return m_auditReport; }
+    QString auditError() const { return m_auditError; }
+    QVariantMap observedDiff() const { return m_observedDiff; }
+    QVariantMap importPreview() const { return m_importPreview; }
+    QVariantMap cleanupPlan() const { return m_cleanupPlan; }
+    QString lastCleanupManifest() const { return m_lastCleanupManifest; }
+    QVariantList userEditablePacks() const;
+    bool observedPackRegistered() const;
+
+    Q_INVOKABLE void runSkillAudit();
+    Q_INVOKABLE void runSyncObserved();
+    Q_INVOKABLE void runDiffObserved();
+    Q_INVOKABLE void runInitUserPack(const QString &packId, const QString &name = {}, const QString &description = {});
+    Q_INVOKABLE void runImportSkill(const QString &skillPath, const QString &packId, const QString &slug = {},
+                                        bool includeOsStock = false, bool apply = false,
+                                        bool allowScoutFindings = false, bool skipScout = false);
+    Q_INVOKABLE void clearImportPreview();
+    Q_INVOKABLE void runPlanCleanup(const QString &packId = {}, bool includeOsStock = false);
+    Q_INVOKABLE void runApplyCleanup(const QString &packId = {}, bool includeOsStock = false);
+    Q_INVOKABLE void runRestoreCleanup(const QString &manifestPath, bool force = false);
+    Q_INVOKABLE void clearCleanupPlan();
+    Q_INVOKABLE QString formatDisplayPath(const QString &path) const;
+    Q_INVOKABLE QString formatDisplayText(const QString &text) const;
+    Q_INVOKABLE bool openObservedSkill(const QString &slugOrCanonicalKey = {});
+    Q_INVOKABLE bool openObservedOverride(const QString &overrideId);
 
 signals:
     void packsChanged();
@@ -174,6 +216,11 @@ signals:
     void selectedLocalChanged();
     void statusChanged();
     void busyChanged();
+    void auditBusyChanged();
+    void auditChanged();
+    void observedDiffChanged();
+    void importPreviewChanged();
+    void cleanupPlanChanged();
     void maintenanceLogChanged();
     void noticeChanged();
     void lastErrorChanged();
@@ -193,6 +240,7 @@ private:
         QString repoDir;
         QString upstreamRepo;
         QString expectedRouters;
+        bool packRootExplicit = false;
     };
 
     static bool packRegistrationsEqual(const PackRecord &a, const PackRecord &b);
@@ -265,6 +313,31 @@ private:
                       bool parseStatusJson = false, bool reloadUpstreamAfter = false,
                       bool reloadLocalAfter = false, bool isVerifiedInstaller = false);
 
+    enum class AuditOp {
+        None,
+        Audit,
+        SyncObserved,
+        DiffObserved,
+        InitPack,
+        ImportPreview,
+        ImportApply,
+        PlanCleanup,
+        ApplyCleanup,
+        RestoreCleanup,
+    };
+
+    QString resolveAuditScriptPath(QString *errOut = nullptr) const;
+    void setAuditError(const QString &err);
+    void startAuditProcess(AuditOp op, const QString &action, const QStringList &subArgs,
+                           bool passRegistry = true, const QString &targetPackId = {},
+                           const QString &targetManifest = {},
+                           const QVariantMap &pendingPreviewParams = {});
+    void handleAuditProcessFinished(AuditOp op, const QString &action, int code, QProcess::ExitStatus status,
+                                    const QByteArray &stdoutData, bool stdoutTruncated,
+                                    const QByteArray &stderrData, const QString &targetPackId,
+                                    const QString &targetManifest, const QVariantMap &previewParams = {});
+    QString resolveObservedSlugForKey(const QString &slugOrCanonicalKey) const;
+
     QString m_registryPath;
     bool m_autoDiscover = true;
     QString m_regConnName;
@@ -334,4 +407,24 @@ private:
     bool m_procReloadUpstream = false;
     bool m_procReloadLocal = false;
     std::unique_ptr<QEventLoopLocker> m_procLocker;
+
+    bool m_auditBusy = false;
+    QString m_auditBusyAction;
+    AuditOp m_auditOp = AuditOp::None;
+    QString m_auditTargetPackId;
+    QString m_auditTargetManifest;
+    QProcess m_auditProc;
+    QTimer m_auditTimeout;
+    QTimer m_auditKillTimer;
+    QByteArray m_auditStdout;
+    bool m_auditStdoutTruncated = false;
+    QByteArray m_auditStderr;
+    std::unique_ptr<QEventLoopLocker> m_auditLocker;
+    QVariantMap m_pendingImportPreviewParams;
+    QVariantMap m_auditReport;
+    QString m_auditError;
+    QVariantMap m_observedDiff;
+    QVariantMap m_importPreview;
+    QVariantMap m_cleanupPlan;
+    QString m_lastCleanupManifest;
 };

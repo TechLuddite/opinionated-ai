@@ -64,10 +64,40 @@ ApplicationWindow {
             Qt.openUrlExternally(link)
     }
 
-    // 0 = Upstream (RO), 1 = Local (RW), 2 = Maintenance & Packs
-    property int mode: initialTab === "local" ? 1 : (initialTab === "maintenance" ? 2 : 0)
+    // 0 = Upstream (RO), 1 = Local (RW), 2 = Maintenance & Packs, 3 = Skills Audit
+    property int mode: initialTab === "local" ? 1 : (initialTab === "maintenance" ? 2 : ((initialTab === "audit" || initialTab === "drift") ? 3 : 0))
     property bool compactDetailOpen: false
     property int draftReturnMode: -1
+
+    // Skills Audit & Observed Mirror UI state
+    property int auditSubTab: initialTab === "drift" ? 1 : 0
+    property string auditTierFilter: "all"
+    property string auditSearch: ""
+    property int selectedAuditSkillIdx: 0
+    property int selectedDriftIdx: 0
+    property int selectedDriftFileIdx: 0
+    property string auditCleanupPackId: ""
+    property bool auditCleanupIncludeOsStock: false
+    property string importSkillPath: ""
+    property string importSkillTier: ""
+    property string importSkillName: ""
+    property bool importIncludeOsStock: false
+    property bool importAllowScoutFindings: false
+    property string pendingAuditConfirmAction: ""
+    property string pendingAuditConfirmTitle: ""
+    property string pendingAuditConfirmBody: ""
+    property string pendingCleanupPackId: ""
+    property bool pendingCleanupIncludeOsStock: false
+
+    readonly property bool cleanupPlanMatches: backend.cleanupPlan.pack_id !== undefined
+        && !backend.cleanupPlan.apply
+        && backend.cleanupPlan.pack_id === (win.auditCleanupPackId === "" ? "*" : win.auditCleanupPackId)
+        && !!backend.cleanupPlan.include_os_stock === win.auditCleanupIncludeOsStock
+
+    onModeChanged: {
+        if (win.mode === 3 && backend.auditReport.summary === undefined && !backend.auditBusy && !backend.busy)
+            backend.runSkillAudit()
+    }
 
     // Local editor form state
     property bool localEditingNew: false
@@ -109,6 +139,9 @@ ApplicationWindow {
 
     readonly property bool typing: helpPopup.opened
         || addPackDialog.opened
+        || newPackDialog.opened
+        || importSkillDialog.opened
+        || auditConfirmDialog.opened
         || deleteConfirmDialog.opened
         || maintConfirmDialog.opened
         || confirmDiscardDialog.opened
@@ -504,6 +537,166 @@ ApplicationWindow {
         return win.okColor
     }
 
+    function tierLabel(tier) {
+        if (tier === "user-actionable")
+            return qsTr("User")
+        if (tier === "os-stock")
+            return qsTr("OS Stock")
+        if (tier === "vendor-builtin")
+            return qsTr("Vendor")
+        if (tier === "plugin-managed")
+            return qsTr("Plugin")
+        if (tier === "managed-opinionated")
+            return qsTr("Managed")
+        if (tier === "broken-symlink")
+            return qsTr("Broken")
+        return tier || ""
+    }
+
+    function tierColor(tier) {
+        if (tier === "user-actionable")
+            return theme.accent
+        if (tier === "os-stock")
+            return win.infoColor
+        if (tier === "vendor-builtin")
+            return win.mutedColor
+        if (tier === "plugin-managed")
+            return theme.colors.magenta || win.infoColor
+        if (tier === "managed-opinionated")
+            return win.okColor
+        if (tier === "broken-symlink")
+            return win.dangerColor
+        return theme.foreground
+    }
+
+    function filteredAuditSkills() {
+        var out = []
+        var rep = backend.auditReport || ({})
+        var q = win.auditSearch.trim().toLowerCase()
+        var tf = win.auditTierFilter
+
+        if (tf !== "broken-symlink") {
+            var skills = rep.skills || []
+            for (var i = 0; i < skills.length; ++i) {
+                var sk = skills[i]
+                if (tf !== "all" && sk.tier !== tf)
+                    continue
+                if (q !== "") {
+                    var hay = (sk.name + " " + (sk.frontmatter_name || "") + " " + (sk.primary_tool || "") + " " + (sk.description || "") + " " + (sk.resolved_dir || "")).toLowerCase()
+                    if (hay.indexOf(q) < 0)
+                        continue
+                }
+                out.push(sk)
+            }
+        }
+        if (tf === "all" || tf === "broken-symlink") {
+            var broken = rep.broken_symlinks || []
+            for (var j = 0; j < broken.length; ++j) {
+                var br = broken[j]
+                if (q !== "") {
+                    var bhay = ((br.name || "") + " " + (br.tool || "") + " " + (br.entry_path || "") + " " + (br.error || "")).toLowerCase()
+                    if (bhay.indexOf(q) < 0)
+                        continue
+                }
+                out.push({
+                    "name": br.name || "broken",
+                    "frontmatter_name": br.name || "broken",
+                    "description": backend.formatDisplayText(br.error || qsTr("Broken or unreadable skill symlink")),
+                    "tier": "broken-symlink",
+                    "primary_tool": br.tool || "",
+                    "resolved_dir": br.entry_path || "",
+                    "frontmatter_tokens": 0,
+                    "total_tokens": 0,
+                    "frontmatter_bytes": 0,
+                    "total_bytes": 0,
+                    "locations": [{
+                        "tool": br.tool || "",
+                        "entry_path": br.entry_path || "",
+                        "is_symlink": !!br.is_symlink,
+                        "symlink_target": br.symlink_target || "",
+                        "tier": "broken-symlink"
+                    }],
+                    "warnings": br.warnings || []
+                })
+            }
+        }
+        return out
+    }
+
+    function driftEntries() {
+        var diff = backend.observedDiff || ({})
+        var out = []
+        var mod = diff.modified || []
+        for (var i = 0; i < mod.length; ++i)
+            out.push(Object.assign({}, mod[i], { "changeKind": "modified" }))
+        var rem = diff.removed || []
+        for (var j = 0; j < rem.length; ++j)
+            out.push(Object.assign({}, rem[j], { "changeKind": "removed" }))
+        var add = diff.added || []
+        for (var k = 0; k < add.length; ++k)
+            out.push(Object.assign({}, add[k], { "changeKind": "added" }))
+        out.sort(function(a, b) {
+            var ar = a.override_review_needed ? 0 : 1
+            var br = b.override_review_needed ? 0 : 1
+            if (ar !== br)
+                return ar - br
+            return String(a.slug || "").localeCompare(String(b.slug || ""))
+        })
+        return out
+    }
+
+    function openImportDialogForSkill(sk) {
+        if (!sk || !sk.locations || sk.locations.length === 0)
+            return
+        win.importSkillPath = sk.locations[0].entry_path || sk.resolved_dir || ""
+        win.importSkillTier = sk.tier || ""
+        win.importSkillName = sk.name || ""
+        win.importIncludeOsStock = (sk.tier === "os-stock")
+        win.importAllowScoutFindings = false
+        backend.clearImportPreview()
+        importSkillDialog.open()
+    }
+
+    function askAuditConfirm(actionKey, titleText, bodyText) {
+        win.pendingAuditConfirmAction = actionKey
+        win.pendingAuditConfirmTitle = titleText
+        win.pendingAuditConfirmBody = bodyText
+        auditConfirmDialog.open()
+    }
+
+    function driftKindLabel(kind) {
+        if (kind === "modified")
+            return qsTr("modified")
+        if (kind === "removed")
+            return qsTr("removed")
+        if (kind === "added")
+            return qsTr("added")
+        return kind || ""
+    }
+
+    function runConfirmedAuditAction() {
+        const act = win.pendingAuditConfirmAction
+        win.pendingAuditConfirmAction = ""
+        if (act === "sync-observed")
+            backend.runSyncObserved()
+        else if (act === "apply-cleanup")
+            backend.runApplyCleanup(win.pendingCleanupPackId, win.pendingCleanupIncludeOsStock)
+        else if (act === "restore-cleanup" && backend.lastCleanupManifest !== "")
+            backend.runRestoreCleanup(backend.lastCleanupManifest, false)
+    }
+
+    function openCleanupDialogConfirm(applyMode) {
+        if (applyMode && win.cleanupPlanMatches) {
+            win.pendingCleanupPackId = win.auditCleanupPackId
+            win.pendingCleanupIncludeOsStock = win.auditCleanupIncludeOsStock
+            win.askAuditConfirm(
+                "apply-cleanup",
+                qsTr("Apply reversible cleanup?"),
+                qsTr("Matching imported standalone skills will be moved into the displaced backup directory with a restore manifest.")
+            )
+        }
+    }
+
     Connections {
         target: backend
         function onSelectedLocalChanged() {
@@ -519,37 +712,47 @@ ApplicationWindow {
         }
     }
 
-    Component.onCompleted: loadLocalEditorFromSelection()
+    Component.onCompleted: {
+        loadLocalEditorFromSelection()
+        if (win.mode === 3 && backend.auditReport.summary === undefined && !backend.auditBusy && !backend.busy)
+            backend.runSkillAudit()
+    }
 
     // Keyboard shortcuts
     Shortcut { sequence: "1"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 0; win.compactDetailOpen = false }) }
     Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 1; win.compactDetailOpen = false }) }
     Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 2; win.compactDetailOpen = false }) }
+    Shortcut { sequence: "4"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 3; win.compactDetailOpen = false }) }
     Shortcut {
         sequence: "/"
-        enabled: !win.typing && win.mode < 2
+        enabled: !win.typing && (win.mode < 2 || (win.mode === 3 && win.auditSubTab === 0))
         onActivated: {
             if (win.mode === 0)
                 upstreamSearchField.forceActiveFocus()
             else if (win.mode === 1)
                 localSearchField.forceActiveFocus()
+            else if (win.mode === 3 && win.auditSubTab === 0)
+                auditSearchField.forceActiveFocus()
         }
     }
     Shortcut {
         sequence: "Ctrl+K"
-        enabled: win.mode < 2
+        enabled: win.mode < 2 || (win.mode === 3 && win.auditSubTab === 0)
         onActivated: {
             if (win.mode === 0)
                 upstreamSearchField.forceActiveFocus()
             else if (win.mode === 1)
                 localSearchField.forceActiveFocus()
+            else if (win.mode === 3 && win.auditSubTab === 0)
+                auditSearchField.forceActiveFocus()
         }
     }
     Shortcut { sequence: "Ctrl+N"; enabled: backend.activePackId !== ""; onActivated: win.startNewLocalEntry(null, -1) }
     Shortcut { sequence: "Ctrl+S"; enabled: win.mode === 1; onActivated: win.saveCurrentLocal() }
     Shortcut {
         sequence: "Escape"
-        enabled: !helpPopup.opened && !addPackDialog.opened && !deleteConfirmDialog.opened && !maintConfirmDialog.opened && !confirmDiscardDialog.opened
+        enabled: !helpPopup.opened && !addPackDialog.opened && !newPackDialog.opened && !importSkillDialog.opened
+            && !auditConfirmDialog.opened && !deleteConfirmDialog.opened && !maintConfirmDialog.opened && !confirmDiscardDialog.opened
             && ((win.mode === 1 && (win.localEditingNew || win.editDirty)) || win.compactDetailOpen)
         onActivated: {
             if (win.mode === 1 && (win.localEditingNew || win.editDirty))
@@ -733,7 +936,7 @@ ApplicationWindow {
                             }
                         }
 
-                        // Segmented 3-mode switcher
+                        // Segmented 4-mode switcher
                         RowLayout {
                             spacing: 6
 
@@ -741,13 +944,16 @@ ApplicationWindow {
                                 model: [
                                     { idx: 0, obj: "tabUpstream", label: qsTr("Upstream (RO)") },
                                     { idx: 1, obj: "tabLocal", label: qsTr("Local (RW)") },
-                                    { idx: 2, obj: "tabMaintenance", label: qsTr("Maintenance") }
+                                    { idx: 2, obj: "tabMaintenance", label: qsTr("Maintenance") },
+                                    { idx: 3, obj: "tabAudit", label: qsTr("Skills Audit") }
                                 ]
 
                                 delegate: UiBtn {
                                     required property var modelData
                                     objectName: modelData.obj
-                                    text: modelData.label
+                                    text: modelData.idx === 3 && ((backend.observedDiff.override_review_needed_count || 0) > 0)
+                                        ? qsTr("%1 (!%2)").arg(modelData.label).arg(backend.observedDiff.override_review_needed_count)
+                                        : modelData.label
                                     compact: win.compactWidth
                                     accentFill: win.mode === modelData.idx
                                     subtle: win.mode !== modelData.idx
@@ -2373,6 +2579,948 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // ==================== MODE 3: SKILLS AUDIT & OBSERVED ====================
+                Item {
+                    id: auditView
+                    objectName: "auditView"
+
+                    readonly property var summaryObj: backend.auditReport.summary || ({})
+                    readonly property var auditSkillsList: win.filteredAuditSkills()
+                    readonly property var selectedAuditSkill: (win.selectedAuditSkillIdx >= 0 && win.selectedAuditSkillIdx < auditSkillsList.length)
+                        ? auditSkillsList[win.selectedAuditSkillIdx] : null
+                    readonly property var driftList: win.driftEntries()
+                    readonly property var selectedDriftItem: (win.selectedDriftIdx >= 0 && win.selectedDriftIdx < driftList.length)
+                        ? driftList[win.selectedDriftIdx] : null
+                    readonly property var selectedFileDiffs: (selectedDriftItem && selectedDriftItem.file_diffs) ? selectedDriftItem.file_diffs : []
+                    readonly property var selectedFileDiff: (win.selectedDriftFileIdx >= 0 && win.selectedDriftFileIdx < selectedFileDiffs.length)
+                        ? selectedFileDiffs[win.selectedDriftFileIdx] : null
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 0
+
+                        // Compact action + sub-tab toolbar
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: auditBarRow.implicitHeight + 12
+                            color: win.surfaceColor
+
+                            RowLayout {
+                                id: auditBarRow
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                anchors.topMargin: 6
+                                anchors.bottomMargin: 6
+                                spacing: 6
+
+                                UiBtn {
+                                    objectName: "auditScanBtn"
+                                    compact: true
+                                    accentFill: backend.auditReport.summary === undefined
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("Scan Skills")
+                                    onClicked: backend.runSkillAudit()
+                                }
+                                UiBtn {
+                                    objectName: "syncObservedBtn"
+                                    compact: true
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("Sync Mirror")
+                                    onClicked: win.askAuditConfirm(
+                                        "sync-observed",
+                                        qsTr("Sync observed skills mirror?"),
+                                        qsTr("This indexes read-only snapshots of installed harness skills into the headless installed-skills database. No files or harness directories are modified.")
+                                    )
+                                }
+                                UiBtn {
+                                    objectName: "checkDriftBtn"
+                                    compact: true
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("Check Drift")
+                                    onClicked: {
+                                        win.auditSubTab = 1
+                                        backend.runDiffObserved()
+                                    }
+                                }
+                                UiBtn {
+                                    objectName: "newUserPackBtn"
+                                    compact: true
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("+ New Pack")
+                                    onClicked: newPackDialog.open()
+                                }
+                                UiBtn {
+                                    objectName: "openObservedPackBtn"
+                                    compact: true
+                                    visible: backend.observedPackRegistered
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("Open Observed Pack")
+                                    onClicked: {
+                                        win.guardDirty(function() {
+                                            if (backend.openObservedSkill("")) {
+                                                win.mode = 0
+                                                win.compactDetailOpen = false
+                                            }
+                                        })
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                // Compact sub-tab switcher
+                                Repeater {
+                                    model: [
+                                        { idx: 0, obj: "auditSubSkills", label: qsTr("Skills") },
+                                        { idx: 1, obj: "auditSubDrift", label: qsTr("Observed Drift") },
+                                        { idx: 2, obj: "auditSubCleanup", label: qsTr("Cleanup") }
+                                    ]
+                                    delegate: UiBtn {
+                                        required property var modelData
+                                        objectName: modelData.obj
+                                        compact: true
+                                        accentFill: win.auditSubTab === modelData.idx
+                                        subtle: win.auditSubTab !== modelData.idx
+                                        text: modelData.label
+                                        onClicked: win.auditSubTab = modelData.idx
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderColor; opacity: 0.35 }
+
+                        // Compact KPI summary strip
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: auditSummaryRow.implicitHeight + 10
+                            color: theme.background
+
+                            RowLayout {
+                                id: auditSummaryRow
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                anchors.topMargin: 5
+                                anchors.bottomMargin: 5
+                                spacing: 14
+
+                                Label {
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(11)
+                                    color: theme.foreground
+                                    text: qsTr("Active FM: ~%1 tok (%2 B)")
+                                        .arg(auditView.summaryObj.active_session_frontmatter_tokens || 0)
+                                        .arg(auditView.summaryObj.active_session_frontmatter_bytes || 0)
+                                }
+                                Label {
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(11)
+                                    color: theme.accent
+                                    text: qsTr("Reclaimable: ~%1 tok")
+                                        .arg(auditView.summaryObj.reclaimable_user_frontmatter_tokens || 0)
+                                }
+                                Label {
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(11)
+                                    color: win.mutedColor
+                                    text: qsTr("Baseline: ~%1 tok")
+                                        .arg(auditView.summaryObj.baseline_non_reclaimable_frontmatter_tokens || 0)
+                                }
+                                Label {
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(11)
+                                    color: win.mutedColor
+                                    text: qsTr("Unique: %1 · Locations: %2 · Broken: %3 · Caches skipped: %4")
+                                        .arg(auditView.summaryObj.unique_skills || 0)
+                                        .arg(auditView.summaryObj.total_install_locations || 0)
+                                        .arg(auditView.summaryObj.broken_symlink_count || 0)
+                                        .arg(auditView.summaryObj.excluded_cache_entries || 0)
+                                }
+                                Item { Layout.fillWidth: true }
+                            }
+                        }
+
+                        // Override review banner when upstream/installed drift affects active overrides
+                        Rectangle {
+                            Layout.fillWidth: true
+                            visible: (backend.observedDiff.override_review_needed_count || 0) > 0
+                            Layout.preferredHeight: ovBannerRow.implicitHeight + 8
+                            color: Qt.rgba(win.warnColor.r, win.warnColor.g, win.warnColor.b, 0.16)
+
+                            RowLayout {
+                                id: ovBannerRow
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
+                                spacing: 8
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(11)
+                                    font.weight: Font.Medium
+                                    color: theme.foreground
+                                    text: qsTr("%1 observed skill(s) with active overrides changed or vanished on disk.")
+                                        .arg(backend.observedDiff.override_review_needed_count || 0)
+                                }
+                                UiBtn {
+                                    compact: true
+                                    visible: win.auditSubTab !== 1
+                                    text: qsTr("Review Drift")
+                                    onClicked: win.auditSubTab = 1
+                                }
+                            }
+                        }
+
+                        // Inline audit error bar if any
+                        Rectangle {
+                            Layout.fillWidth: true
+                            visible: backend.auditError !== ""
+                            Layout.preferredHeight: auditErrLbl.implicitHeight + 8
+                            color: Qt.rgba(win.dangerColor.r, win.dangerColor.g, win.dangerColor.b, 0.14)
+
+                            Label {
+                                id: auditErrLbl
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                anchors.topMargin: 4
+                                anchors.bottomMargin: 4
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                font.pixelSize: win.px(11)
+                                color: win.dangerColor
+                                text: backend.auditError
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderColor; opacity: 0.35 }
+
+                        StackLayout {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            currentIndex: win.auditSubTab
+
+                            // -------- Audit Sub-view 0: 4-Tier Skills Explorer --------
+                            RowLayout {
+                                spacing: 0
+
+                                // Left filter + skill list
+                                Rectangle {
+                                    Layout.preferredWidth: win.compactWidth ? 260 : 340
+                                    Layout.fillHeight: true
+                                    color: win.surfaceColor
+
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 6
+
+                                        UiField {
+                                            id: auditSearchField
+                                            objectName: "auditSearchField"
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Filter audited skills...")
+                                            text: win.auditSearch
+                                            onTextEdited: {
+                                                win.auditSearch = text
+                                                win.selectedAuditSkillIdx = 0
+                                            }
+                                        }
+
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+
+                                            Repeater {
+                                                model: [
+                                                    { key: "all", label: qsTr("All") },
+                                                    { key: "user-actionable", label: qsTr("User") },
+                                                    { key: "os-stock", label: qsTr("OS Stock") },
+                                                    { key: "vendor-builtin", label: qsTr("Vendor") },
+                                                    { key: "plugin-managed", label: qsTr("Plugin") },
+                                                    { key: "managed-opinionated", label: qsTr("Managed") },
+                                                    { key: "broken-symlink", label: qsTr("Broken") }
+                                                ]
+                                                delegate: UiBtn {
+                                                    required property var modelData
+                                                    compact: true
+                                                    accentFill: win.auditTierFilter === modelData.key
+                                                    subtle: win.auditTierFilter !== modelData.key
+                                                    text: modelData.label
+                                                    onClicked: {
+                                                        win.auditTierFilter = modelData.key
+                                                        win.selectedAuditSkillIdx = 0
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        ListView {
+                                            id: auditSkillList
+                                            objectName: "auditSkillList"
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            spacing: 3
+                                            model: auditView.auditSkillsList
+                                            ScrollBar.vertical: ScrollBar {}
+
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                required property int index
+                                                width: auditSkillList.width - 4
+                                                implicitHeight: skRow.implicitHeight + 10
+                                                radius: Math.min(4, theme.radius)
+                                                color: index === win.selectedAuditSkillIdx ? win.selectedRowBg : "transparent"
+                                                border.width: index === win.selectedAuditSkillIdx ? 1 : 0
+                                                border.color: win.subtleBorder
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: win.selectedAuditSkillIdx = index
+                                                }
+
+                                                ColumnLayout {
+                                                    id: skRow
+                                                    anchors.fill: parent
+                                                    anchors.margins: 5
+                                                    spacing: 2
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 6
+
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 7
+                                                            Layout.preferredHeight: 7
+                                                            radius: 3.5
+                                                            color: win.tierColor(modelData.tier)
+                                                        }
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            textFormat: Text.PlainText
+                                                            elide: Text.ElideRight
+                                                            font.pixelSize: win.px(11.5)
+                                                            font.weight: Font.DemiBold
+                                                            color: theme.foreground
+                                                            text: modelData.name || ""
+                                                        }
+                                                        Label {
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: win.px(10)
+                                                            color: win.tierColor(modelData.tier)
+                                                            text: win.tierLabel(modelData.tier)
+                                                        }
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        textFormat: Text.PlainText
+                                                        elide: Text.ElideRight
+                                                        font.pixelSize: win.px(10)
+                                                        color: win.mutedColor
+                                                        text: qsTr("%1 · %2 loc · ~%3 fm / %4 tot tok")
+                                                            .arg(modelData.primary_tool || "")
+                                                            .arg((modelData.locations || []).length)
+                                                            .arg(modelData.frontmatter_tokens || 0)
+                                                            .arg(modelData.total_tokens || 0)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: auditView.auditSkillsList.length === 0
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(11)
+                                            color: win.mutedColor
+                                            text: backend.auditReport.summary === undefined
+                                                ? qsTr("Click Scan Skills to inspect installed harness skills.")
+                                                : qsTr("No matching skills in this filter.")
+                                        }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: win.borderColor; opacity: 0.35 }
+
+                                // Right skill detail + actions
+                                Flickable {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    contentWidth: width
+                                    contentHeight: skDetailCol.implicitHeight + 20
+                                    clip: true
+                                    ScrollBar.vertical: ScrollBar {}
+
+                                    ColumnLayout {
+                                        id: skDetailCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: 12
+                                        spacing: 8
+
+                                        Label {
+                                            visible: auditView.selectedAuditSkill === null
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(12)
+                                            color: win.mutedColor
+                                            text: qsTr("Select an audited skill to view details, locations, and import options.")
+                                        }
+
+                                        ColumnLayout {
+                                            id: skDetailInner
+                                            visible: auditView.selectedAuditSkill !== null
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            readonly property var sk: auditView.selectedAuditSkill || ({})
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 8
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(15)
+                                                    font.weight: Font.DemiBold
+                                                    color: theme.foreground
+                                                    elide: Text.ElideRight
+                                                    text: skDetailInner.sk.name || ""
+                                                }
+                                                Rectangle {
+                                                    radius: Math.min(4, theme.radius)
+                                                    color: "transparent"
+                                                    border.color: win.tierColor(skDetailInner.sk.tier)
+                                                    border.width: 1
+                                                    implicitWidth: tierPillLbl.implicitWidth + 12
+                                                    implicitHeight: tierPillLbl.implicitHeight + 6
+                                                    Label {
+                                                        id: tierPillLbl
+                                                        anchors.centerIn: parent
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: win.px(10)
+                                                        color: win.tierColor(skDetailInner.sk.tier)
+                                                        text: win.tierLabel(skDetailInner.sk.tier)
+                                                    }
+                                                }
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: !!(skDetailInner.sk.description && skDetailInner.sk.description !== "")
+                                                wrapMode: Text.Wrap
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(11.5)
+                                                color: theme.foreground
+                                                text: backend.formatDisplayText(skDetailInner.sk.description || "")
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WrapAnywhere
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(10.5)
+                                                color: win.mutedColor
+                                                text: qsTr("Path: %1").arg(skDetailInner.sk.resolved_dir ? backend.formatDisplayPath(skDetailInner.sk.resolved_dir) : "n/a")
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(11)
+                                                color: theme.foreground
+                                                text: qsTr("Frontmatter: ~%1 tok (%2 B) · Total: ~%3 tok (%4 B) · Files: %5")
+                                                    .arg(skDetailInner.sk.frontmatter_tokens || 0)
+                                                    .arg(skDetailInner.sk.frontmatter_bytes || 0)
+                                                    .arg(skDetailInner.sk.total_tokens || 0)
+                                                    .arg(skDetailInner.sk.total_bytes || 0)
+                                                    .arg(skDetailInner.sk.file_count || 0)
+                                            }
+
+                                            Flow {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+
+                                                UiBtn {
+                                                    objectName: "importSkillBtn"
+                                                    compact: true
+                                                    accentFill: skDetailInner.sk.tier === "user-actionable"
+                                                    enabled: !backend.auditBusy && !backend.busy
+                                                        && (skDetailInner.sk.tier === "user-actionable" || skDetailInner.sk.tier === "os-stock")
+                                                    text: qsTr("Import to Pack")
+                                                    onClicked: win.openImportDialogForSkill(skDetailInner.sk)
+                                                }
+                                                UiBtn {
+                                                    objectName: "openSkillInObservedBtn"
+                                                    compact: true
+                                                    visible: skDetailInner.sk.tier !== "managed-opinionated"
+                                                        && skDetailInner.sk.tier !== "broken-symlink"
+                                                        && backend.observedPackRegistered
+                                                    enabled: !backend.auditBusy && !backend.busy
+                                                    text: qsTr("Read & Override in Observed Pack")
+                                                    onClicked: {
+                                                        var ckey = skDetailInner.sk.canonical_key || ""
+                                                        win.guardDirty(function() {
+                                                            if (backend.openObservedSkill(ckey)) {
+                                                                win.mode = 0
+                                                                win.compactDetailOpen = false
+                                                            }
+                                                        })
+                                                    }
+                                                }
+                                                UiBtn {
+                                                    objectName: "openManagedPackBtn"
+                                                    compact: true
+                                                    visible: skDetailInner.sk.tier === "managed-opinionated"
+                                                        && !!(skDetailInner.sk.managed_pack_id)
+                                                    text: qsTr("Open Managed Pack")
+                                                    onClicked: {
+                                                        var mpid = skDetailInner.sk.managed_pack_id
+                                                        win.guardDirty(function() {
+                                                            if (backend.selectPack(mpid)) {
+                                                                win.mode = 0
+                                                                win.compactDetailOpen = false
+                                                            }
+                                                        })
+                                                    }
+                                                }
+                                            }
+
+                                            Label {
+                                                text: qsTr("Install Locations (%1)").arg((skDetailInner.sk.locations || []).length)
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(11.5)
+                                                font.weight: Font.DemiBold
+                                                color: theme.foreground
+                                            }
+
+                                            Repeater {
+                                                model: skDetailInner.sk.locations || []
+                                                delegate: Rectangle {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: locLblCol.implicitHeight + 10
+                                                    radius: Math.min(4, theme.radius)
+                                                    color: win.surfaceColor
+                                                    border.color: win.subtleBorder
+
+                                                    ColumnLayout {
+                                                        id: locLblCol
+                                                        anchors.fill: parent
+                                                        anchors.margins: 5
+                                                        spacing: 2
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: win.px(10.5)
+                                                            font.weight: Font.Medium
+                                                            color: theme.foreground
+                                                            text: modelData.is_symlink
+                                                                ? qsTr("%1 (symlink)").arg(modelData.tool || "")
+                                                                : (modelData.tool || "")
+                                                        }
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            wrapMode: Text.WrapAnywhere
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: win.px(10)
+                                                            color: win.mutedColor
+                                                            text: backend.formatDisplayPath(modelData.entry_path || "")
+                                                                + (modelData.symlink_target ? (" -> " + backend.formatDisplayPath(modelData.symlink_target)) : "")
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Label {
+                                                visible: (skDetailInner.sk.warnings || []).length > 0
+                                                text: qsTr("Warnings")
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(11.5)
+                                                font.weight: Font.DemiBold
+                                                color: win.warnColor
+                                            }
+                                            Repeater {
+                                                model: skDetailInner.sk.warnings || []
+                                                delegate: Label {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(10.5)
+                                                    color: win.warnColor
+                                                    text: "• " + backend.formatDisplayText(String(modelData))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // -------- Audit Sub-view 1: Observed Mirror Drift & Unified Diff --------
+                            RowLayout {
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.preferredWidth: win.compactWidth ? 260 : 340
+                                    Layout.fillHeight: true
+                                    color: win.surfaceColor
+
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideRight
+                                            font.pixelSize: win.px(10.5)
+                                            color: win.mutedColor
+                                            text: backend.observedDiff.checked_at === undefined
+                                                ? qsTr("Click Check Drift to compare live harness skills against the observed snapshot.")
+                                                : qsTr("Add: %1 · Mod: %2 · Rem: %3 · Same: %4")
+                                                    .arg((backend.observedDiff.added || []).length)
+                                                    .arg((backend.observedDiff.modified || []).length)
+                                                    .arg((backend.observedDiff.removed || []).length)
+                                                    .arg(backend.observedDiff.unchanged_count || 0)
+                                        }
+
+                                        ListView {
+                                            id: driftListView
+                                            objectName: "driftListView"
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            spacing: 3
+                                            model: auditView.driftList
+                                            ScrollBar.vertical: ScrollBar {}
+
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                required property int index
+                                                width: driftListView.width - 4
+                                                implicitHeight: drCol.implicitHeight + 10
+                                                radius: Math.min(4, theme.radius)
+                                                color: index === win.selectedDriftIdx ? win.selectedRowBg : "transparent"
+                                                border.width: index === win.selectedDriftIdx ? 1 : 0
+                                                border.color: win.subtleBorder
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: {
+                                                        win.selectedDriftIdx = index
+                                                        win.selectedDriftFileIdx = 0
+                                                    }
+                                                }
+
+                                                ColumnLayout {
+                                                    id: drCol
+                                                    anchors.fill: parent
+                                                    anchors.margins: 5
+                                                    spacing: 2
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 6
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            textFormat: Text.PlainText
+                                                            elide: Text.ElideRight
+                                                            font.pixelSize: win.px(11)
+                                                            font.weight: Font.DemiBold
+                                                            color: theme.foreground
+                                                            text: modelData.slug || ""
+                                                        }
+                                                        Label {
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: win.px(10)
+                                                            color: modelData.changeKind === "removed"
+                                                                ? win.dangerColor
+                                                                : (modelData.changeKind === "added" ? win.okColor : win.warnColor)
+                                                            text: win.driftKindLabel(modelData.changeKind || "")
+                                                        }
+                                                    }
+                                                    Label {
+                                                        visible: !!modelData.override_review_needed
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: win.px(10)
+                                                        font.weight: Font.DemiBold
+                                                        color: win.warnColor
+                                                        text: qsTr("Override review needed (%1)").arg((modelData.active_override_ids || []).length)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: win.borderColor; opacity: 0.35 }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    spacing: 6
+
+                                    Item { Layout.preferredHeight: 2 }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 10
+                                        Layout.rightMargin: 10
+                                        visible: auditView.selectedDriftItem !== null
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(13)
+                                            font.weight: Font.DemiBold
+                                            color: theme.foreground
+                                            elide: Text.ElideRight
+                                            text: auditView.selectedDriftItem ? (auditView.selectedDriftItem.slug || "") : ""
+                                        }
+                                        UiBtn {
+                                            compact: true
+                                            visible: auditView.selectedDriftItem !== null
+                                                && (auditView.selectedDriftItem.changeKind === "modified"
+                                                    || auditView.selectedDriftItem.changeKind === "removed")
+                                                && backend.observedPackRegistered
+                                            text: qsTr("Open Skill")
+                                            onClicked: {
+                                                var sl = auditView.selectedDriftItem.slug || ""
+                                                win.guardDirty(function() {
+                                                    if (backend.openObservedSkill(sl)) {
+                                                        win.mode = 0
+                                                        win.compactDetailOpen = false
+                                                    }
+                                                })
+                                            }
+                                        }
+                                        Repeater {
+                                            model: (auditView.selectedDriftItem && auditView.selectedDriftItem.active_override_ids) || []
+                                            delegate: UiBtn {
+                                                required property var modelData
+                                                compact: true
+                                                accentFill: true
+                                                text: qsTr("Review Override: %1").arg(String(modelData))
+                                                onClicked: {
+                                                    var oid = String(modelData)
+                                                    win.guardDirty(function() {
+                                                        if (backend.openObservedOverride(oid)) {
+                                                            win.mode = 1
+                                                            win.compactDetailOpen = false
+                                                        }
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 10
+                                        Layout.rightMargin: 10
+                                        visible: auditView.selectedFileDiffs.length > 0
+                                        spacing: 4
+
+                                        Repeater {
+                                            model: auditView.selectedFileDiffs
+                                            delegate: UiBtn {
+                                                required property var modelData
+                                                required property int index
+                                                compact: true
+                                                accentFill: index === win.selectedDriftFileIdx
+                                                subtle: index !== win.selectedDriftFileIdx
+                                                text: qsTr("%1 (%2)").arg(modelData.file || "").arg(win.driftKindLabel(modelData.status || ""))
+                                                onClicked: win.selectedDriftFileIdx = index
+                                            }
+                                        }
+                                    }
+
+                                    Flickable {
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        Layout.leftMargin: 10
+                                        Layout.rightMargin: 10
+                                        Layout.bottomMargin: 10
+                                        contentWidth: width
+                                        contentHeight: diffHtmlEdit.implicitHeight + 12
+                                        clip: true
+                                        ScrollBar.vertical: ScrollBar {}
+
+                                        TextEdit {
+                                            id: diffHtmlEdit
+                                            objectName: "driftDiffViewer"
+                                            width: parent.width
+                                            readOnly: true
+                                            selectByMouse: true
+                                            wrapMode: TextEdit.Wrap
+                                            textFormat: TextEdit.RichText
+                                            color: theme.foreground
+                                            font.family: theme.fontFamily
+                                            font.pixelSize: win.px(11)
+                                            text: auditView.selectedFileDiff
+                                                ? backend.renderDiff(auditView.selectedFileDiff.unified_diff || "", win.markdownPalette)
+                                                : (auditView.driftList.length === 0 && backend.observedDiff.checked_at !== undefined
+                                                    ? "<p>" + qsTr("Live skills match the observed snapshot.") + "</p>"
+                                                    : "")
+                                        }
+                                    }
+                                }
+                            }
+
+                            // -------- Audit Sub-view 2: Reversible Cleanup & Restore --------
+                            Flickable {
+                                contentWidth: width
+                                contentHeight: cleanCol.implicitHeight + 24
+                                clip: true
+                                ScrollBar.vertical: ScrollBar {}
+
+                                ColumnLayout {
+                                    id: cleanCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 12
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        UiCombo {
+                                            objectName: "cleanupPackCombo"
+                                            Layout.preferredWidth: 220
+                                            model: {
+                                                let opts = [{ id: "", name: qsTr("All user packs") }]
+                                                const ulist = backend.userEditablePacks || []
+                                                for (let i = 0; i < ulist.length; ++i)
+                                                    opts.push(ulist[i])
+                                                return opts
+                                            }
+                                            textRole: "name"
+                                            onActivated: function(idx) {
+                                                if (idx >= 0 && idx < model.length) {
+                                                    win.auditCleanupPackId = model[idx].id || ""
+                                                    backend.clearCleanupPlan()
+                                                }
+                                            }
+                                        }
+                                        CheckBox {
+                                            objectName: "cleanupOsStockCheck"
+                                            text: qsTr("Include OS stock symlinks")
+                                            checked: win.auditCleanupIncludeOsStock
+                                            onToggled: {
+                                                win.auditCleanupIncludeOsStock = checked
+                                                backend.clearCleanupPlan()
+                                            }
+                                        }
+                                        UiBtn {
+                                            objectName: "planCleanupBtn"
+                                            compact: true
+                                            enabled: !backend.auditBusy && !backend.busy
+                                            text: qsTr("Preview Cleanup")
+                                            onClicked: backend.runPlanCleanup(win.auditCleanupPackId, win.auditCleanupIncludeOsStock)
+                                        }
+                                        UiBtn {
+                                            objectName: "applyCleanupBtn"
+                                            compact: true
+                                            accentFill: true
+                                            enabled: !backend.auditBusy && !backend.busy
+                                                && win.cleanupPlanMatches
+                                                && ((backend.cleanupPlan.displaceable || []).length > 0)
+                                            text: qsTr("Apply Cleanup")
+                                            onClicked: win.openCleanupDialogConfirm(true)
+                                        }
+                                        UiBtn {
+                                            objectName: "restoreCleanupBtn"
+                                            compact: true
+                                            enabled: !backend.auditBusy && !backend.busy && backend.lastCleanupManifest !== ""
+                                            text: qsTr("Restore Last Batch")
+                                            onClicked: win.askAuditConfirm(
+                                                "restore-cleanup",
+                                                qsTr("Restore last cleanup batch?"),
+                                                qsTr("This moves backed-up skill directories and symlinks back to their original locations from %1.")
+                                                    .arg(backend.formatDisplayPath(backend.lastCleanupManifest))
+                                            )
+                                        }
+                                    }
+
+                                    Label {
+                                        visible: backend.cleanupPlan.pack_id !== undefined
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: win.px(11.5)
+                                        color: theme.foreground
+                                        text: qsTr("Displaceable: %1 entries · Est. savings: ~%2 frontmatter tokens (%3 total tokens) · Skipped: %4")
+                                            .arg((backend.cleanupPlan.displaceable || []).length)
+                                            .arg(backend.cleanupPlan.saved_frontmatter_tokens || 0)
+                                            .arg(backend.cleanupPlan.saved_total_tokens || 0)
+                                            .arg((backend.cleanupPlan.skipped || []).length)
+                                    }
+
+                                    Label {
+                                        visible: backend.lastCleanupManifest !== ""
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.WrapAnywhere
+                                        font.pixelSize: win.px(10.5)
+                                        color: win.okColor
+                                        text: qsTr("Last backup manifest: %1").arg(backend.formatDisplayPath(backend.lastCleanupManifest))
+                                    }
+
+                                    Repeater {
+                                        model: backend.cleanupPlan.displaceable || []
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            implicitHeight: cDispLbl.implicitHeight + 8
+                                            radius: Math.min(4, theme.radius)
+                                            color: win.surfaceColor
+                                            border.color: win.subtleBorder
+
+                                            Label {
+                                                id: cDispLbl
+                                                anchors.fill: parent
+                                                anchors.margins: 4
+                                                wrapMode: Text.WrapAnywhere
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(10.5)
+                                                color: theme.foreground
+                                                text: qsTr("%1/%2 -> pack:%3 (%4)")
+                                                    .arg(modelData.tool || "")
+                                                    .arg(modelData.name || "")
+                                                    .arg(modelData.imported_pack_id || "")
+                                                    .arg(backend.formatDisplayPath(modelData.entry_path || ""))
+                                            }
+                                        }
+                                    }
+
+                                    Repeater {
+                                        model: backend.cleanupPlan.skipped || []
+                                        delegate: Label {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WrapAnywhere
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(10)
+                                            color: win.mutedColor
+                                            text: qsTr("Skipped %1: %2")
+                                                .arg(modelData.name || "")
+                                                .arg(backend.formatDisplayText(modelData.reason || ""))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -2397,12 +3545,13 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         textFormat: Text.PlainText
                         font.pixelSize: win.px(10)
-                        color: (!backend.busy && backend.lastError !== "") ? win.dangerColor : win.mutedColor
+                        color: (!(backend.busy || backend.auditBusy) && (backend.lastError !== "" || backend.auditError !== "")) ? win.dangerColor : win.mutedColor
                         elide: Text.ElideRight
-                        text: backend.busy
-                            ? qsTr("Working: %1...").arg(backend.busyAction)
-                            : (backend.lastError !== "" ? backend.lastError
-                                : (backend.notice !== "" ? backend.notice : qsTr("1/2/3 tabs · / search · Ctrl+N new · Ctrl+S save · Esc cancel · ? help")))
+                        text: (backend.busy || backend.auditBusy)
+                            ? qsTr("Working: %1...").arg(backend.busy ? backend.busyAction : backend.auditBusyAction)
+                            : ((backend.lastError !== "" ? backend.lastError
+                                : (backend.auditError !== "" ? backend.auditError
+                                    : (backend.notice !== "" ? backend.notice : qsTr("1/2/3/4 tabs · / search · Ctrl+N new · Ctrl+S save · Esc cancel · ? help")))))
                     }
                 }
             }
@@ -2655,6 +3804,257 @@ ApplicationWindow {
         }
     }
 
+    // Initialize new custom user pack dialog
+    Dialog {
+        id: newPackDialog
+        objectName: "newPackDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: qsTr("New Custom User Pack")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: win.subtleBorder
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onOpened: {
+            newPackIdField.text = ""
+            newPackNameField.text = ""
+            newPackDescField.text = ""
+            newPackIdField.forceActiveFocus()
+        }
+        onAccepted: backend.runInitUserPack(newPackIdField.text, newPackNameField.text, newPackDescField.text)
+
+        ColumnLayout {
+            implicitWidth: 400
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            UiField { id: newPackIdField; objectName: "newPackIdField"; Layout.fillWidth: true; placeholderText: qsTr("Pack slug ID (e.g. my-python-pack)") }
+            UiField { id: newPackNameField; objectName: "newPackNameField"; Layout.fillWidth: true; placeholderText: qsTr("Display name (optional)") }
+            UiField { id: newPackDescField; objectName: "newPackDescField"; Layout.fillWidth: true; placeholderText: qsTr("Description (optional)") }
+        }
+    }
+
+    // Import standalone / OS stock skill into a user pack (with Luddite Scout preflight)
+    Dialog {
+        id: importSkillDialog
+        objectName: "importSkillDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: qsTr("Import Skill to Pack")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: win.subtleBorder
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Close
+        onOpened: {
+            importSlugField.text = ""
+            importSlugField.forceActiveFocus()
+        }
+
+        readonly property string targetPackId: (importTargetPackCombo.currentIndex >= 0
+            && importTargetPackCombo.currentIndex < backend.userEditablePacks.length
+            && backend.userEditablePacks[importTargetPackCombo.currentIndex])
+            ? (backend.userEditablePacks[importTargetPackCombo.currentIndex].id || "")
+            : ""
+        readonly property bool importPreviewMatches: backend.importPreview.target_slug !== undefined
+            && backend.importPreview.requested_skill_path === win.importSkillPath
+            && backend.importPreview.requested_pack_id === importSkillDialog.targetPackId
+            && (backend.importPreview.requested_slug || "") === importSlugField.text.trim()
+            && !!backend.importPreview.requested_include_os_stock === win.importIncludeOsStock
+            && !!backend.importPreview.requested_allow_scout_findings === win.importAllowScoutFindings
+
+        ColumnLayout {
+            implicitWidth: 460
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                font.weight: Font.DemiBold
+                color: theme.foreground
+                text: win.importSkillName + "  (" + win.tierLabel(win.importSkillTier) + ")"
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WrapAnywhere
+                textFormat: Text.PlainText
+                font.pixelSize: win.px(10.5)
+                color: win.mutedColor
+                text: backend.formatDisplayPath(win.importSkillPath)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                UiCombo {
+                    id: importTargetPackCombo
+                    objectName: "importTargetPackCombo"
+                    Layout.fillWidth: true
+                    enabled: backend.userEditablePacks.length > 0
+                    model: backend.userEditablePacks
+                    textRole: "name"
+                    onActivated: backend.clearImportPreview()
+                }
+                UiBtn {
+                    compact: true
+                    text: qsTr("+ New Pack")
+                    onClicked: {
+                        importSkillDialog.close()
+                        newPackDialog.open()
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: backend.userEditablePacks.length === 0
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                font.pixelSize: win.px(10.5)
+                color: win.warnColor
+                text: qsTr("No custom user pack exists yet. Create one with + New Pack first.")
+            }
+
+            UiField {
+                id: importSlugField
+                objectName: "importSlugField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Target skill slug override (optional)")
+                onTextEdited: backend.clearImportPreview()
+            }
+
+            CheckBox {
+                visible: win.importSkillTier === "os-stock"
+                checked: win.importIncludeOsStock
+                text: qsTr("Allow importing OS stock symlinked skill")
+                onToggled: {
+                    win.importIncludeOsStock = checked
+                    backend.clearImportPreview()
+                }
+            }
+
+            CheckBox {
+                visible: backend.auditError.indexOf("Luddite Scout blocked") >= 0
+                    || !!(backend.importPreview.scout && backend.importPreview.scout.findings)
+                checked: win.importAllowScoutFindings
+                text: qsTr("Allow Scout findings (reviewed risk)")
+                onToggled: {
+                    win.importAllowScoutFindings = checked
+                    backend.clearImportPreview()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: backend.auditError !== ""
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                font.pixelSize: win.px(10.5)
+                color: win.dangerColor
+                text: backend.auditError
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                visible: importSkillDialog.importPreviewMatches
+                radius: Math.min(4, theme.radius)
+                color: win.surfaceColor
+                border.color: win.subtleBorder
+                implicitHeight: impPrevLbl.implicitHeight + 10
+
+                Label {
+                    id: impPrevLbl
+                    anchors.fill: parent
+                    anchors.margins: 5
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    font.pixelSize: win.px(10.5)
+                    color: theme.foreground
+                    text: importSkillDialog.importPreviewMatches
+                        ? qsTr("Preview: %1 -> %2 (%3 files, %4 fm B) · Scout: %5")
+                            .arg(backend.importPreview.target_slug || "")
+                            .arg(backend.importPreview.pack_id || "")
+                            .arg(backend.importPreview.file_count || 0)
+                            .arg(backend.importPreview.frontmatter_bytes || 0)
+                            .arg((backend.importPreview.scout && backend.importPreview.scout.status) || "n/a")
+                        : ""
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                UiBtn {
+                    objectName: "previewImportBtn"
+                    enabled: !backend.auditBusy && !backend.busy && backend.userEditablePacks.length > 0
+                    text: qsTr("Preview & Scout Check")
+                    onClicked: {
+                        backend.runImportSkill(win.importSkillPath, importSkillDialog.targetPackId, importSlugField.text, win.importIncludeOsStock, false, win.importAllowScoutFindings, false)
+                    }
+                }
+                UiBtn {
+                    objectName: "applyImportBtn"
+                    accentFill: true
+                    enabled: !backend.auditBusy && !backend.busy && backend.userEditablePacks.length > 0
+                        && importSkillDialog.importPreviewMatches
+                    text: qsTr("Apply Import")
+                    onClicked: {
+                        backend.runImportSkill(win.importSkillPath, importSkillDialog.targetPackId, importSlugField.text, win.importIncludeOsStock, true, win.importAllowScoutFindings, false)
+                        importSkillDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirmation dialog for Skills Audit / Observed Mirror / Cleanup actions
+    Dialog {
+        id: auditConfirmDialog
+        objectName: "auditConfirmDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: win.pendingAuditConfirmTitle
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: win.subtleBorder
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: win.runConfirmedAuditAction()
+        onRejected: {
+            win.pendingAuditConfirmAction = ""
+            focusSink.forceActiveFocus()
+        }
+
+        Item {
+            implicitWidth: 380
+            implicitHeight: auditConfirmLbl.implicitHeight
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                id: auditConfirmLbl
+                anchors.left: parent.left
+                anchors.right: parent.right
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                color: theme.foreground
+                text: win.pendingAuditConfirmBody
+            }
+        }
+    }
+
     // Keyboard shortcuts help popup
     Popup {
         id: helpPopup
@@ -2670,7 +4070,7 @@ ApplicationWindow {
         }
 
         ColumnLayout {
-            implicitWidth: 370
+            implicitWidth: 390
             spacing: 6
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
@@ -2682,7 +4082,7 @@ ApplicationWindow {
                 font.pixelSize: win.px(14)
                 color: theme.foreground
             }
-            Label { text: qsTr("1 / 2 / 3  Switch Upstream, Local, Maintenance"); textFormat: Text.PlainText; color: theme.foreground }
+            Label { text: qsTr("1 / 2 / 3 / 4  Switch Upstream, Local, Maintenance, Audit"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("/ or Ctrl+K  Focus search"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("Up / Down  Move through list"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("Ctrl+N  Create new local entry"); textFormat: Text.PlainText; color: theme.foreground }

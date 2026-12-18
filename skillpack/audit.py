@@ -15,7 +15,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -946,15 +948,57 @@ def _finalize_headless_upstream(up_db: Path) -> None:
     os.chmod(up_db, 0o644)
 
 
-def _register_headless_pack(
+def _assert_expected_reg_row(
+    pack_id: str,
+    reg_abs: Path,
+    rid: str,
+    r_up: str | None,
+    r_loc: str | None,
+    r_proot: str | None,
+    expected_existing_row: dict,
+) -> None:
+    """Verify all four identity/path fields of a live registry row match expected_existing_row unconditionally."""
+    exp_id = expected_existing_row.get("id")
+    if not isinstance(exp_id, str) or not exp_id or exp_id != pack_id or rid != pack_id:
+        raise ValueError(f"target user pack {pack_id!r} registration ID mismatch during import in {reg_abs}")
+    try:
+        live_root = str(Path(r_proot).resolve()) if isinstance(r_proot, str) and r_proot.strip() else ""
+    except OSError:
+        live_root = os.path.abspath(r_proot) if isinstance(r_proot, str) and r_proot.strip() else ""
+    exp_root = expected_existing_row.get("pack_root")
+    exp_up_raw = expected_existing_row.get("upstream_db")
+    exp_loc_raw = expected_existing_row.get("local_db")
+    if (
+        not isinstance(exp_root, str) or not exp_root.strip()
+        or not isinstance(exp_up_raw, str) or not exp_up_raw.strip()
+        or not isinstance(exp_loc_raw, str) or not exp_loc_raw.strip()
+    ):
+        raise ValueError(f"target user pack {pack_id!r} expected registration row is incomplete")
+    live_up = str(_abs_no_deref(r_up)) if isinstance(r_up, str) and r_up.strip() else ""
+    live_loc = str(_abs_no_deref(r_loc)) if isinstance(r_loc, str) and r_loc.strip() else ""
+    exp_up = str(_abs_no_deref(exp_up_raw))
+    exp_loc = str(_abs_no_deref(exp_loc_raw))
+    if not live_root or live_root != exp_root or live_up != exp_up or live_loc != exp_loc:
+        raise ValueError(f"target user pack {pack_id!r} registration changed during import in {reg_abs}")
+
+
+def _register_pack_locked(
     reg_db: Path,
     pack_id: str,
     name: str,
     description: str,
     up_db: Path,
     local_db: Path,
+    *,
+    cli_path: str = "",
+    pack_root: str = "",
+    repo_dir: str = "",
+    upstream_repo: str = "",
+    expected_routers: str = "",
+    fail_if_exists: bool = False,
+    expected_existing_row: dict | None = None,
 ) -> None:
-    """Register a data-only pack (no CLI symlink or routers in ~/.agents/skills) in registry.db."""
+    """Register or update a pack entry in registry.db inside an exclusive lock + IMMEDIATE tx."""
     up_abs = _abs_no_deref(up_db)
     loc_abs = _abs_no_deref(local_db)
     reg_abs = _abs_no_deref(reg_db)
@@ -968,24 +1012,30 @@ def _register_headless_pack(
         with engine._acquire_dir_lock(dfd, reg_abs.parent, f"{reg_abs.name}.lock", label="registry lock"):
             for fname in (reg_abs.name, f"{reg_abs.name}-wal", f"{reg_abs.name}-shm", f"{reg_abs.name}-journal"):
                 engine._check_safe_file_in_dir(dfd, fname, label=fname, display_path=reg_abs.with_name(fname))
-            existed_nonempty = False
-            try:
-                dfd_reg = engine._open_safe_file_in_dir(
-                    dfd,
-                    reg_abs.name,
-                    os.O_RDWR | os.O_CREAT | os.O_EXCL,
-                    mode=0o600,
-                    label="registry.db",
-                    display_path=reg_abs,
-                )
-                os.fchmod(dfd_reg, 0o600)
-                st_open = os.fstat(dfd_reg)
-                os.close(dfd_reg)
-            except FileExistsError:
+            if expected_existing_row is not None:
                 st_open = engine._check_safe_file_in_dir(dfd, reg_abs.name, label="registry.db", display_path=reg_abs)
-                if st_open is None:
-                    raise FileNotFoundError(f"registry.db not found at {reg_abs}")
-                existed_nonempty = st_open.st_size > 0
+                if st_open is None or st_open.st_size == 0:
+                    raise ValueError(f"target user pack {pack_id!r} registry missing or empty at {reg_abs}")
+                existed_nonempty = True
+            else:
+                existed_nonempty = False
+                try:
+                    dfd_reg = engine._open_safe_file_in_dir(
+                        dfd,
+                        reg_abs.name,
+                        os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                        mode=0o600,
+                        label="registry.db",
+                        display_path=reg_abs,
+                    )
+                    os.fchmod(dfd_reg, 0o600)
+                    st_open = os.fstat(dfd_reg)
+                    os.close(dfd_reg)
+                except FileExistsError:
+                    st_open = engine._check_safe_file_in_dir(dfd, reg_abs.name, label="registry.db", display_path=reg_abs)
+                    if st_open is None:
+                        raise FileNotFoundError(f"registry.db not found at {reg_abs}")
+                    existed_nonempty = st_open.st_size > 0
             conn = engine._open_verified_sqlite_rw(dfd, reg_abs.parent, reg_abs.name, st_open, timeout=5.0)
             try:
                 if existed_nonempty:
@@ -998,9 +1048,15 @@ def _register_headless_pack(
                 reg_cols = {r[1] for r in conn.execute("PRAGMA table_info(packs)").fetchall()}
                 if "pack_root" not in reg_cols:
                     conn.execute("ALTER TABLE packs ADD COLUMN pack_root TEXT NOT NULL DEFAULT ''")
-                existing_rows = conn.execute("SELECT id, upstream_db, local_db FROM packs").fetchall()
-                for rid, r_up, r_loc in existing_rows:
+                existing_rows = conn.execute("SELECT id, upstream_db, local_db, pack_root FROM packs").fetchall()
+                matched_expected = False
+                for rid, r_up, r_loc, r_proot in existing_rows:
                     if rid == pack_id:
+                        if fail_if_exists:
+                            raise FileExistsError(f"pack {pack_id!r} is already registered in {reg_abs}")
+                        if expected_existing_row is not None:
+                            _assert_expected_reg_row(pack_id, reg_abs, rid, r_up, r_loc, r_proot, expected_existing_row)
+                            matched_expected = True
                         continue
                     pair = [("upstream_db", up_abs), ("local_db", loc_abs), ("registry_db", reg_abs)]
                     if r_up:
@@ -1008,28 +1064,54 @@ def _register_headless_pack(
                     if r_loc:
                         pair.append((f"registered_local:{rid}", Path(r_loc)))
                     engine._assert_distinct_db_paths(pair)
+                if expected_existing_row is not None and not matched_expected:
+                    raise ValueError(f"target user pack {pack_id!r} was removed from {reg_abs} during import")
                 engine._upgrade_registry_rows_tx(conn, pack_id)
                 conn.execute(
                     """INSERT INTO packs(
                         id, name, description, upstream_db, local_db, cli_path,
                         pack_root, repo_dir, upstream_repo, expected_routers, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, '', '', '', '', '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         description = excluded.description,
                         upstream_db = excluded.upstream_db,
                         local_db = excluded.local_db,
-                        cli_path = '',
-                        pack_root = '',
-                        repo_dir = '',
-                        upstream_repo = '',
-                        expected_routers = '',
+                        cli_path = excluded.cli_path,
+                        pack_root = excluded.pack_root,
+                        repo_dir = excluded.repo_dir,
+                        upstream_repo = excluded.upstream_repo,
+                        expected_routers = excluded.expected_routers,
                         updated_at = excluded.updated_at""",
-                    (pack_id, name, description, str(up_abs), str(loc_abs), now_iso),
+                    (
+                        pack_id,
+                        name,
+                        description,
+                        str(up_abs),
+                        str(loc_abs),
+                        cli_path,
+                        pack_root,
+                        repo_dir,
+                        upstream_repo,
+                        expected_routers,
+                        now_iso,
+                    ),
                 )
                 conn.commit()
             finally:
                 conn.close()
+
+
+def _register_headless_pack(
+    reg_db: Path,
+    pack_id: str,
+    name: str,
+    description: str,
+    up_db: Path,
+    local_db: Path,
+) -> None:
+    """Register a data-only pack (no CLI symlink or routers in ~/.agents/skills) in registry.db."""
+    _register_pack_locked(reg_db, pack_id, name, description, up_db, local_db)
 
 
 def _observed_pack_config() -> dict:
@@ -1555,10 +1637,27 @@ def _rebuild_user_pack(
     pack_cfg: dict,
     local_dir: Path,
     reg_db: Path,
+    *,
+    fail_if_registered: bool = False,
+    expected_existing_row: dict | None = None,
 ) -> dict:
     src_dir = pack_dir / "source"
     rendered_dir = pack_dir / "rendered"
 
+    if expected_existing_row is not None:
+        live_rows = {pr["id"]: pr for pr in _load_registry_pack_roots(reg_db) if pr.get("id")}
+        live_row = live_rows.get(pack_cfg["pack_id"])
+        if live_row is None:
+            raise ValueError(f"target user pack {pack_cfg['pack_id']!r} was removed from {reg_db} during import")
+        _assert_expected_reg_row(
+            pack_cfg["pack_id"],
+            _abs_no_deref(reg_db),
+            live_row["id"],
+            live_row.get("upstream_db"),
+            live_row.get("local_db"),
+            live_row.get("pack_root"),
+            expected_existing_row,
+        )
     summary = render_pack.render_pack(
         pack_cfg,
         rendered_dir,
@@ -1572,28 +1671,69 @@ def _rebuild_user_pack(
     )
     up_db = rendered_dir / pack_cfg["skill_name"] / "data" / "upstream.db"
     cli_path = rendered_dir / pack_cfg["skill_name"] / "scripts" / pack_cfg["cli_name"]
-    prev_registered_local = _lookup_registered_local_db(reg_db, pack_cfg["pack_id"])
+    if expected_existing_row is not None:
+        prev_registered_local = _abs_no_deref(expected_existing_row["local_db"])
+    elif fail_if_registered:
+        prev_registered_local = None
+    else:
+        prev_registered_local = _lookup_registered_local_db(reg_db, pack_cfg["pack_id"])
     local_db = _ensure_local_db_initialized(up_db, local_dir, reg_db, pack_cfg)
     if prev_registered_local is not None:
         _migrate_legacy_local_db(prev_registered_local, local_dir, up_db, reg_db, pack_cfg)
-    engine.register_pack(
-        pack_id=pack_cfg["pack_id"],
-        name=pack_cfg["display_name"],
-        description=pack_cfg["description"],
-        upstream_db=str(up_db),
-        local_db=str(local_db),
-        cli_path=str(cli_path),
-        pack_root=str(rendered_dir),
-        repo_dir="",
-        upstream_repo=pack_cfg.get("upstream_repo", ""),
-        reg_path=str(reg_db),
+    routers_str = ",".join(
+        r["name"] for r in (pack_cfg.get("routers") or []) if isinstance(r, dict) and r.get("name")
     )
+    if fail_if_registered or expected_existing_row is not None:
+        _register_pack_locked(
+            reg_db,
+            pack_cfg["pack_id"],
+            pack_cfg["display_name"],
+            pack_cfg["description"],
+            up_db,
+            local_db,
+            cli_path=str(cli_path),
+            pack_root=str(rendered_dir),
+            repo_dir="",
+            upstream_repo=pack_cfg.get("upstream_repo", ""),
+            expected_routers=routers_str,
+            fail_if_exists=fail_if_registered,
+            expected_existing_row=expected_existing_row,
+        )
+    else:
+        engine.register_pack(
+            pack_id=pack_cfg["pack_id"],
+            name=pack_cfg["display_name"],
+            description=pack_cfg["description"],
+            upstream_db=str(up_db),
+            local_db=str(local_db),
+            cli_path=str(cli_path),
+            pack_root=str(rendered_dir),
+            repo_dir="",
+            upstream_repo=pack_cfg.get("upstream_repo", ""),
+            reg_path=str(reg_db),
+        )
     return {
         "render_summary": summary,
         "upstream_db": str(up_db),
         "local_db": str(local_db),
         "cli_path": str(cli_path),
     }
+
+
+def _registry_pack_exists(registry_path: Path, pack_id: str) -> bool:
+    reg = _abs_no_deref(registry_path)
+    st = engine._check_safe_regular_file(reg, label="registry.db", allow_missing=True)
+    if st is None:
+        return False
+    conn = sqlite3.connect(f"file:{reg}?mode=ro", uri=True, timeout=5.0)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(packs)").fetchall()}
+        if "id" not in cols:
+            return False
+        row = conn.execute("SELECT 1 FROM packs WHERE id = ? LIMIT 1", (pack_id,)).fetchone()
+        return row is not None
+    finally:
+        conn.close()
 
 
 def init_user_pack(
@@ -1613,11 +1753,8 @@ def init_user_pack(
 
     home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
-    pack_dir = droot / "packs" / pack_id
-    src_dir = pack_dir / "source"
-    skills_dir = src_dir / "skills"
-    if (src_dir / "pack.json").exists():
-        raise FileExistsError(f"pack {pack_id!r} already exists at {pack_dir}")
+    if _registry_pack_exists(reg, pack_id):
+        raise FileExistsError(f"pack {pack_id!r} is already registered in {reg}")
 
     display_name = (name or f"Custom Pack: {pack_id}").strip()
     desc = (description or f"User-managed Opinionated AI pack ({pack_id}).").strip()
@@ -1647,15 +1784,41 @@ def init_user_pack(
 
     with engine._open_safe_dir_fd(droot, label="data root", create=True, mode=0o700):
         pass
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
-        pass
+    packs_root = droot / "packs"
+    with engine._open_safe_dir_fd(packs_root, label="packs root", create=True, mode=0o700) as packs_dfd:
+        with engine._acquire_dir_lock(packs_dfd, packs_root, ".pack-init.lock", label="pack init lock"):
+            if _registry_pack_exists(reg, pack_id):
+                raise FileExistsError(f"pack {pack_id!r} is already registered in {reg}")
 
-    _atomic_write_text(src_dir / "pack.json", json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
-    _atomic_write_text(src_dir / "categories.json", json.dumps({"general": "General"}, indent=2) + "\n", mode=0o644)
-    _atomic_write_text(src_dir / "problems.jsonl", "", mode=0o644)
+            pack_dir = packs_root / pack_id
+            src_dir = pack_dir / "source"
+            skills_dir = src_dir / "skills"
+            if (src_dir / "pack.json").exists():
+                raise FileExistsError(f"pack {pack_id!r} already exists at {pack_dir}")
 
-    built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
+            existed_pack_dir = pack_dir.exists() or pack_dir.is_symlink()
+            committed_registry = False
+            try:
+                skills_dir.mkdir(parents=True, exist_ok=True)
+                with engine._open_safe_dir_fd(local_dir, label="local directory", create=True, mode=0o700):
+                    pass
+
+                _atomic_write_text(src_dir / "pack.json", json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
+                _atomic_write_text(src_dir / "categories.json", json.dumps({"general": "General"}, indent=2) + "\n", mode=0o644)
+                _atomic_write_text(src_dir / "problems.jsonl", "", mode=0o644)
+
+                built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg, fail_if_registered=True)
+                committed_registry = True
+            except BaseException:
+                is_reg = committed_registry
+                if not is_reg:
+                    try:
+                        is_reg = _registry_pack_exists(reg, pack_id)
+                    except (OSError, sqlite3.Error, ValueError):
+                        is_reg = True
+                if not is_reg and not existed_pack_dir and pack_dir.exists() and not pack_dir.is_symlink():
+                    shutil.rmtree(pack_dir, ignore_errors=True)
+                raise
     return {
         "pack_id": pack_id,
         "name": display_name,
@@ -1708,6 +1871,109 @@ def _run_scout_preflight(
     return {"status": "findings-allowed", "exit_code": proc.returncode, "summary": combined, "findings": True}
 
 
+def _verified_user_pack_entry(pdir: Path, reg_by_id: dict[str, dict]) -> dict | None:
+    """Return verified registry row iff pdir is an active, un-aliased user pack matching its registered root."""
+    if not pdir.is_dir() or pdir.is_symlink() or pdir.name == OBSERVED_PACK_ID:
+        return None
+    reg_row = reg_by_id.get(pdir.name)
+    if not reg_row or not reg_row.get("pack_root"):
+        return None
+    rendered_dir = pdir / "rendered"
+    if not rendered_dir.is_dir() or rendered_dir.is_symlink():
+        return None
+    try:
+        expected_rendered = str(rendered_dir.resolve(strict=True))
+    except OSError:
+        return None
+    if reg_row["pack_root"] != expected_rendered:
+        return None
+    pack_json = pdir / "source" / "pack.json"
+    if not pack_json.is_file() or pack_json.is_symlink():
+        return None
+    return reg_row
+
+
+def _compute_import_source_sha256(
+    resolved_dir: Path,
+    file_hashes: dict[str, str],
+    non_md_paths: list[str],
+    warnings: list[str],
+    *,
+    target_pack_reg: dict | None = None,
+) -> str:
+    """Compute a deterministic digest covering regular files, symlink targets, excluded dirs, and warnings."""
+    del non_md_paths  # Direct os.walk below covers every regular file, symlink, and excluded subdir.
+    entries: list[list[str]] = []
+    for cur_root, dirs, files in os.walk(resolved_dir, topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            cand = cur_path / d
+            rel_dir = cand.relative_to(resolved_dir).as_posix() + "/"
+            if cand.is_symlink():
+                try:
+                    entries.append([rel_dir, "symlink_dir", os.readlink(cand)])
+                except OSError:
+                    entries.append([rel_dir, "symlink_dir", ""])
+                continue
+            if d in {".git", "__pycache__", ".trash"}:
+                entries.append([rel_dir, "excluded_dir", ""])
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fn in sorted(files):
+            cand = cur_path / fn
+            rel = cand.relative_to(resolved_dir).as_posix()
+            try:
+                st_cand = cand.lstat()
+            except OSError:
+                entries.append([rel, "missing", ""])
+                continue
+            if stat.S_ISLNK(st_cand.st_mode):
+                try:
+                    entries.append([rel, "symlink_file", os.readlink(cand)])
+                except OSError:
+                    entries.append([rel, "symlink_file", ""])
+            elif stat.S_ISREG(st_cand.st_mode):
+                if rel in file_hashes:
+                    entries.append([rel, "md", file_hashes[rel]])
+                else:
+                    try:
+                        h = hashlib.sha256()
+                        with cand.open("rb") as fh:
+                            while True:
+                                chunk = fh.read(65536)
+                                if not chunk:
+                                    break
+                                h.update(chunk)
+                        entries.append([rel, "file", h.hexdigest()])
+                    except OSError:
+                        entries.append([rel, "unreadable", ""])
+            else:
+                entries.append([rel, "other", str(stat.S_IFMT(st_cand.st_mode))])
+    entries.sort()
+    canonical = json.dumps(
+        {
+            "entries": entries,
+            "warnings": sorted(warnings),
+            "target_pack": (
+                {
+                    "id": target_pack_reg.get("id", ""),
+                    "pack_root": target_pack_reg.get("pack_root", ""),
+                    "upstream_db": target_pack_reg.get("upstream_db", ""),
+                    "local_db": target_pack_reg.get("local_db", ""),
+                }
+                if target_pack_reg is not None
+                else {}
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _sha256_bytes(canonical)
+
+
 def import_skill_to_pack(
     skill_path: Path | str,
     pack_id: str,
@@ -1715,6 +1981,7 @@ def import_skill_to_pack(
     slug: str | None = None,
     include_os_stock: bool = False,
     apply: bool = False,
+    expected_source_sha256: str | None = None,
     scout_bin: Path | str | None = None,
     skip_scout: bool = False,
     allow_scout_findings: bool = False,
@@ -1730,12 +1997,14 @@ def import_skill_to_pack(
     if not cand.exists() and not cand.is_symlink():
         raise FileNotFoundError(f"skill path not found: {cand}")
 
+    reg_rows = _load_registry_pack_roots(reg)
+    reg_by_id = {pr["id"]: pr for pr in reg_rows if pr.get("id")}
     is_sym = cand.is_symlink()
     tier, managed_pid, resolved, _ = _classify_entry(
         cand,
         is_sym,
         TIER_USER,
-        _load_registry_pack_roots(reg),
+        reg_rows,
         os_stock_prefixes,
         home_dir=home,
     )
@@ -1753,12 +2022,31 @@ def import_skill_to_pack(
     pack_dir = droot / "packs" / pack_id
     src_dir = pack_dir / "source"
     pack_json = src_dir / "pack.json"
-    if not pack_json.is_file():
-        raise FileNotFoundError(f"target user pack {pack_id!r} not initialized at {pack_dir} (run pack-init first)")
+    verified_reg = _verified_user_pack_entry(pack_dir, reg_by_id)
+    if verified_reg is None:
+        raise ValueError(
+            f"target user pack {pack_id!r} is missing, unregistered, or does not match registered pack_root in {reg}"
+        )
 
     docs, file_hashes, warnings, non_md_paths = _read_safe_md_tree(resolved, root_boundary=resolved)
     if "SKILL.md" not in docs:
         raise ValueError(f"missing readable SKILL.md inside {resolved}")
+
+    source_sha256 = _compute_import_source_sha256(
+        resolved,
+        file_hashes,
+        non_md_paths,
+        warnings,
+        target_pack_reg=verified_reg,
+    )
+    if apply and expected_source_sha256 is not None:
+        exp_src = expected_source_sha256.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_src):
+            raise ValueError(f"invalid expected_source_sha256 {expected_source_sha256!r} (expected 64-char hex digest)")
+        if exp_src != source_sha256:
+            raise ValueError(
+                f"import source changed since preview (expected {exp_src}, current {source_sha256}); run preview again"
+            )
 
     target_slug = _slug_part(slug or cand.name)
     if not build_upstream.SLUG_RE.fullmatch(target_slug):
@@ -1787,6 +2075,7 @@ def import_skill_to_pack(
         "files": sorted(docs.keys()),
         "non_md_files": non_md_paths,
         "skill_md_sha256": file_hashes["SKILL.md"],
+        "source_sha256": source_sha256,
         "frontmatter_bytes": fm_bytes,
         "total_bytes": sum(len(v.encode("utf-8")) for v in docs.values()),
         "scout": scout_result,
@@ -1826,7 +2115,13 @@ def import_skill_to_pack(
         if not pack_cfg.get("default_skill"):
             pack_cfg["default_skill"] = target_slug
             _atomic_write_text(pack_json, json.dumps(pack_cfg, indent=2) + "\n", mode=0o644)
-        built = _rebuild_user_pack(pack_dir, pack_cfg, local_dir, reg)
+        built = _rebuild_user_pack(
+            pack_dir,
+            pack_cfg,
+            local_dir,
+            reg,
+            expected_existing_row=verified_reg,
+        )
     except BaseException:
         rollback_ok = True
         try:
@@ -1870,18 +2165,25 @@ def import_skill_to_pack(
     return res_payload
 
 
-def _find_imported_skill_trees(droot: Path, pack_id: str | None) -> list[dict]:
-    """Return full markdown file-hash trees for imported skills across user packs."""
+def _find_imported_skill_trees(
+    droot: Path,
+    pack_id: str | None,
+    *,
+    registry_path: Path | None = None,
+) -> list[dict]:
+    """Return full markdown file-hash trees for imported skills across eligible registered user packs."""
     packs_dir = droot / "packs"
     out: list[dict] = []
     if not packs_dir.is_dir():
         return out
+    reg = registry_path if registry_path is not None else (droot / "registry.db")
+    reg_by_id = {pr["id"]: pr for pr in _load_registry_pack_roots(reg) if pr.get("id")}
     targets = [packs_dir / pack_id] if pack_id else sorted(packs_dir.iterdir())
     for pdir in targets:
-        if not pdir.is_dir() or pdir.name == OBSERVED_PACK_ID:
+        if _verified_user_pack_entry(pdir, reg_by_id) is None:
             continue
         skills_src = pdir / "source" / "skills"
-        if not skills_src.is_dir():
+        if not skills_src.is_dir() or skills_src.is_symlink():
             continue
         for sdir in sorted(skills_src.iterdir()):
             if not sdir.is_dir() or sdir.is_symlink():
@@ -2016,7 +2318,7 @@ def plan_cleanup(
         project_dir=project_dir,
         os_stock_prefixes=os_stock_prefixes,
     )
-    imported_trees = _find_imported_skill_trees(droot, pack_id)
+    imported_trees = _find_imported_skill_trees(droot, pack_id, registry_path=reg)
 
     eligible_tiers = {TIER_USER}
     if include_os_stock:
@@ -2091,11 +2393,33 @@ def plan_cleanup(
                 "imported_pack_id": tree_match["pack_id"],
                 "imported_slug": tree_match["slug"],
                 "skill_md_sha256": item["skill_md_sha256"],
+                "flat_file_hashes": item.get("flat_file_hashes", {}),
                 "frontmatter_bytes": item["frontmatter_bytes"],
                 "total_bytes": item["total_bytes"],
             })
             saved_fm_bytes += item["frontmatter_bytes"]
             saved_total_bytes += item["total_bytes"]
+
+    plan_canonical = json.dumps(
+        [
+            {
+                "entry_path": d["entry_path"],
+                "tier": d["tier"],
+                "is_symlink": bool(d["is_symlink"]),
+                "symlink_target": d["symlink_target"],
+                "imported_pack_id": d["imported_pack_id"],
+                "imported_slug": d["imported_slug"],
+                "skill_md_sha256": d["skill_md_sha256"],
+                "flat_file_hashes": d["flat_file_hashes"],
+                "frontmatter_bytes": d["frontmatter_bytes"],
+                "total_bytes": d["total_bytes"],
+            }
+            for d in displaceable
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    plan_sha256 = _sha256_bytes(plan_canonical)
 
     return {
         "pack_id": pack_id or "*",
@@ -2106,6 +2430,7 @@ def plan_cleanup(
         "saved_frontmatter_tokens": _estimate_tokens(saved_fm_bytes),
         "saved_total_bytes": saved_total_bytes,
         "saved_total_tokens": _estimate_tokens(saved_total_bytes),
+        "plan_sha256": plan_sha256,
     }
 
 
@@ -2144,6 +2469,7 @@ def apply_cleanup(
     pack_id: str | None = None,
     include_os_stock: bool = False,
     apply: bool = False,
+    expected_plan_sha256: str | None = None,
     home_dir: Path | None = None,
     data_root: Path | None = None,
     registry_path: Path | None = None,
@@ -2166,6 +2492,13 @@ def apply_cleanup(
     )
     if not apply:
         return {"apply": False, **plan}
+
+    if expected_plan_sha256 is not None:
+        exp_sha = expected_plan_sha256.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+            raise ValueError(f"invalid expected_plan_sha256: {expected_plan_sha256!r}")
+        if plan["plan_sha256"] != exp_sha:
+            raise ValueError("cleanup plan changed since preview; re-run preview before applying")
 
     planned_records: list[dict] = []
     seen_specs: list[tuple[list[Path], list[Path]]] = []
@@ -2363,19 +2696,67 @@ def restore_cleanup(
         validated_entries.append((rec, dest))
 
     restored: list[str] = []
-    for rec, dest in validated_entries:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if (dest.exists() or dest.is_symlink()) and force:
-            if dest.is_symlink() or dest.is_file():
-                dest.unlink()
+    undo_ops: list[tuple[dict, Path, dict]] = []
+    force_stage: Path | None = None
+    try:
+        for idx, (rec, dest) in enumerate(validated_entries):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            st_op: dict = {"prev_backup": None, "prev_kind": "", "restoring_started": False}
+            undo_ops.append((rec, dest, st_op))
+            if (dest.exists() or dest.is_symlink()) and force:
+                if force_stage is None:
+                    force_stage = Path(tempfile.mkdtemp(dir=batch_dir, prefix=".restore-stage-"))
+                prev_backup = force_stage / f"prev-{idx:03d}"
+                if dest.is_symlink():
+                    st_op["prev_kind"] = "symlink"
+                    st_op["prev_backup"] = prev_backup
+                    st_link = os.readlink(dest)
+                    os.symlink(st_link, prev_backup)
+                    dest.unlink()
+                else:
+                    st_op["prev_kind"] = "file" if dest.is_file() else "dir"
+                    st_op["prev_backup"] = prev_backup
+                    shutil.move(str(dest), str(prev_backup))
+            st_op["restoring_started"] = True
+            if rec["kind"] == "symlink":
+                os.symlink(rec["symlink_target"], dest)
             else:
-                shutil.rmtree(dest)
-        if rec["kind"] == "symlink":
-            os.symlink(rec["symlink_target"], dest)
-        else:
-            bpath = batch_dir / rec["backup_rel"]
-            shutil.move(str(bpath), str(dest))
-        restored.append(str(dest))
+                bpath = batch_dir / rec["backup_rel"]
+                shutil.move(str(bpath), str(dest))
+            restored.append(str(dest))
+    except BaseException:
+        rollback_clean = True
+        for rec, dest, st_op in reversed(undo_ops):
+            prev_backup = st_op["prev_backup"]
+            prev_kind = st_op["prev_kind"]
+            try:
+                if st_op["restoring_started"]:
+                    if rec["kind"] == "symlink":
+                        if dest.is_symlink() and os.readlink(dest) == rec["symlink_target"]:
+                            dest.unlink()
+                    else:
+                        bpath = batch_dir / rec["backup_rel"]
+                        if dest.exists() and not dest.is_symlink() and not bpath.exists():
+                            shutil.move(str(dest), str(bpath))
+                if prev_backup is not None and (prev_backup.exists() or prev_backup.is_symlink()):
+                    if not (dest.exists() or dest.is_symlink()):
+                        if prev_kind == "symlink":
+                            os.symlink(os.readlink(prev_backup), dest)
+                            prev_backup.unlink()
+                        else:
+                            shutil.move(str(prev_backup), str(dest))
+                    elif not st_op["restoring_started"] and prev_kind == "symlink":
+                        prev_backup.unlink()
+                    else:
+                        rollback_clean = False
+            except OSError:
+                rollback_clean = False
+        if force_stage is not None and rollback_clean and not any(force_stage.iterdir()):
+            shutil.rmtree(force_stage, ignore_errors=True)
+        raise
+
+    if force_stage is not None:
+        shutil.rmtree(force_stage, ignore_errors=True)
 
     return {
         "manifest_path": str(mpath),
@@ -2450,6 +2831,7 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--scout-bin", type=Path, default=None, help="Path to luddite-scout CLI.")
     p_imp.add_argument("--skip-scout", action="store_true", help="Skip Luddite Scout check.")
     p_imp.add_argument("--allow-scout-findings", action="store_true", help="Proceed despite Scout findings.")
+    p_imp.add_argument("--expected-source-sha256", default=None, help="Expected preview source SHA-256 digest before applying.")
     p_imp.add_argument("--apply", action="store_true", help="Perform import and rebuild pack (dry-run by default).")
     p_imp.add_argument("--home", type=Path, default=None)
     p_imp.add_argument("--data-root", type=Path, default=None)
@@ -2461,13 +2843,26 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--pack", default=None, help="Restrict cleanup to skills matching this pack.")
     p_clean.add_argument("--include-os-stock", action="store_true", help="Allow displacing OS stock symlinks.")
     p_clean.add_argument("--apply", action="store_true", help="Perform displacement (dry-run by default).")
+    p_clean.add_argument("--expected-plan-sha256", default=None, help="Expected preview plan SHA-256 digest before applying.")
 
     p_rest = sub.add_parser("restore", help="Restore displaced skills from a cleanup manifest.json.")
     p_rest.add_argument("manifest", type=Path, help="Path to manifest.json.")
     p_rest.add_argument("--force", action="store_true", help="Overwrite existing paths on restore.")
     p_rest.add_argument("--json", action="store_true")
 
+    class _CancelledBySignal(BaseException):
+        pass
+
     args = parser.parse_args(argv)
+
+    prev_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM")
+    if has_sigterm:
+        def _on_sigterm(signum, frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise _CancelledBySignal("cancelled by SIGTERM")
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         if args.cmd == "audit":
             out = scan_installed_skills(
@@ -2530,6 +2925,7 @@ def main(argv: list[str] | None = None) -> int:
                 slug=args.slug,
                 include_os_stock=args.include_os_stock,
                 apply=args.apply,
+                expected_source_sha256=args.expected_source_sha256,
                 scout_bin=args.scout_bin,
                 skip_scout=args.skip_scout,
                 allow_scout_findings=args.allow_scout_findings,
@@ -2545,6 +2941,7 @@ def main(argv: list[str] | None = None) -> int:
                 pack_id=args.pack,
                 include_os_stock=args.include_os_stock,
                 apply=args.apply,
+                expected_plan_sha256=args.expected_plan_sha256,
                 home_dir=args.home,
                 data_root=args.data_root,
                 registry_path=args.registry,
@@ -2558,9 +2955,15 @@ def main(argv: list[str] | None = None) -> int:
             out = restore_cleanup(args.manifest, force=args.force)
             print(json.dumps(out, indent=2) if args.json else f"Restored {out['restored_count']} entries from {out['manifest_path']}")
             return 0
+    except _CancelledBySignal as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 143
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if has_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     return 1
 
 
