@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Opinionated AI
-Comment=Browse read-only upstream knowledge packs and manage local SQLite overrides and logbooks
-Comment[da]=Gennemse skrivebeskyttede videnspakker og administrer lokale overskrivelser og logbog
+Comment=Browse read-only knowledge packs, manage SQLite overrides, and audit installed agent skills
+Comment[da]=Gennemse skrivebeskyttede videnspakker, administrer lokale SQLite-overskrivelser og revider installerede skills
 Exec=opinionated
 Icon=opinionated
 Terminal=false
 Categories=System;Utility;
-Keywords=opinionated;knowledge;sqlite;overrides;logbook;
+Keywords=opinionated;knowledge;sqlite;overrides;logbook;skills;audit;observed;drift;
 StartupWMClass=opinionated
