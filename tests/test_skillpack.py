@@ -1005,6 +1005,180 @@ class SkillpackTests(unittest.TestCase):
             self.assertIn("`op-python skill py-core -- --full`", retooled)
             self.assertIn("`op-python skill py-core 'back\\slash'`", retooled)
 
+    def test_search_and_or_topup_prefix_fallback_and_cross_source_hints(self):
+        # Helper units: suffix stripping, minimum stem length, dedupe, cap, and quoting.
+        self.assertEqual(engine.prefix_terms(["dogfighting", "Shooter", "shoot", "pip", "uses"]), ["dogfight", "shoot", "uses"])
+        self.assertEqual(engine.prefix_terms(["Python.h", "snake_case-term"]), ["python", "snake", "case", "term"])
+        self.assertEqual(len(engine.prefix_terms([f"term{i}word" for i in range(10)])), engine.PREFIX_MAX_TERMS)
+        self.assertEqual(engine.fts_prefix_expr(["dogfighting", "shooter"]), '"dogfight"* OR "shoot"*')
+        self.assertIsNone(engine.fts_prefix_expr(['"*"', "++", "a.b"]))
+
+        # Unsafe punctuation and wildcard tokens never reach FTS5 as syntax.
+        mem = sqlite3.connect(":memory:")
+        mem.execute("CREATE VIRTUAL TABLE t USING fts5(body, rid UNINDEXED)")
+        mem.execute("INSERT INTO t(body, rid) VALUES ('dogfight tuning', 'r1')")
+        mem_sql = "SELECT rid FROM t WHERE t MATCH ? ORDER BY rank LIMIT ?"
+        for unsafe in (['"*"'], ["*"], ['a"b*', "NEAR("], ['"', "*", "dogfighting*"], ["AND", "OR", "NOT"], ["col:x", "^y", "-z"]):
+            try:
+                rows, used_prefix = engine.query_fts_ranked(mem, mem_sql, unsafe, [], 5, prefix_fallback=True)
+            except sqlite3.OperationalError as exc:
+                self.fail(f"tokens {unsafe!r} raised sqlite3.OperationalError: {exc}")
+            self.assertIsInstance(rows, list)
+        rows, used_prefix = engine.query_fts_ranked(mem, mem_sql, ['"', "*", "dogfighting*"], [], 5, prefix_fallback=True)
+        self.assertEqual([r[0] for r in rows], ["r1"])
+        self.assertTrue(used_prefix)
+        self.assertEqual(engine.query_fts_ranked(mem, mem_sql, ["dogfighting"], [], 5), ([], False))
+        self.assertEqual(engine.query_fts_ranked(mem, mem_sql, ["dogfight"], [], 0, prefix_fallback=True), ([], False))
+        mem.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skills_root = tmp_path / "skills"
+            _write_sample_skills(skills_root)
+            corpus, cats = _write_sample_corpus(tmp_path)
+            with corpus.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "slug": "shoot-loop-stall",
+                    "title": "Arcade shoot loop stalls",
+                    "category": "runtime",
+                    "symptom": "Arcade shoot loop stalls after the first frame",
+                    "cause": "Blocking call inside the frame callback.",
+                    "fix": "Move the blocking call off the frame callback.",
+                    "verify": "python3 game.py",
+                    "applies_to": ["python"],
+                    "severity": "low",
+                    "frequency": "rare",
+                    "audit_status": "corrected",
+                    "sources": ["https://example.invalid/shoot-loop"],
+                }) + "\n")
+            out_db = tmp_path / "upstream.db"
+            build_upstream.build(corpus, cats, out_db, skills_dirs=[skills_root], pack=_sample_pack())
+            rw = sqlite3.connect(str(out_db))
+            base_seq = rw.execute("SELECT COALESCE(MAX(seq), 0) FROM skill_sections").fetchone()[0]
+            for i, (frag, heading, body) in enumerate(
+                (
+                    ("dogfight-tuning", "Dogfight tuning", "Tune dogfight turn rates."),
+                    ("quokka-alpha", "Quokka alpha", "quokka wombat together"),
+                    ("quokka-only", "Quokka only", "quokka alone"),
+                    ("wombat-only", "Wombat only", "wombat alone"),
+                    ("narwhal-notes", "Narwhal notes", "narwhal alone"),
+                    ("ocelot-notes", "Ocelot notes", "ocelot alone"),
+                ),
+                1,
+            ):
+                sec_id = f"skill:py-core/venv.md#{frag}"
+                rw.execute(
+                    "INSERT INTO skill_sections(section_id, skill_name, filename, heading, level, seq, body) VALUES (?, 'py-core', 'venv.md', ?, 2, ?, ?)",
+                    (sec_id, heading, base_seq + i, body),
+                )
+                rw.execute(
+                    "INSERT INTO skill_sections_fts(heading, skill_name, filename, body, section_id) VALUES (?, 'py-core', 'venv.md', ?, ?)",
+                    (heading, body, sec_id),
+                )
+            rw.commit()
+            rw.close()
+            env = {"OPINIONATED_UPSTREAM_DB": str(out_db), "OPINIONATED_LOCAL_DIR": str(tmp_path / "local")}
+
+            def search(*argv):
+                res = run_cli(ENGINE, ["search", *argv], env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertNotIn("OperationalError", res.stderr)
+                return res.stdout
+
+            def lines(out, *prefixes):
+                return [ln for ln in out.splitlines() if ln.startswith(prefixes)]
+
+            # Two-word skill query where AND misses and OR hits, with and without --source skill.
+            for extra in (["--source", "skill"], ["--limit", "10"]):
+                out = search("narwhal", "ocelot", *extra)
+                sk = lines(out, "[SKILL")
+                self.assertEqual(len(sk), 2, out)
+                self.assertTrue(all(ln.startswith("[SKILL] ") for ln in sk), out)
+                self.assertIn("skill:py-core/venv.md#narwhal-notes", out)
+                self.assertIn("skill:py-core/venv.md#ocelot-notes", out)
+
+            # Two-word skill query where AND hits one row and OR tops up behind it.
+            for extra in (["--source", "skill"], ["--limit", "10"]):
+                out = search("quokka", "wombat", *extra)
+                sk = lines(out, "[SKILL")
+                self.assertEqual(len(sk), 3, out)
+                self.assertIn("skill:py-core/venv.md#quokka-alpha", sk[0])
+                self.assertIn("skill:py-core/venv.md#quokka-only", out)
+                self.assertIn("skill:py-core/venv.md#wombat-only", out)
+                self.assertNotIn("[SKILL~]", out)
+            # The OR top-up stops at the skill limit.
+            capped = lines(search("quokka", "wombat", "--source", "skill", "--limit", "2"), "[SKILL")
+            self.assertEqual(len(capped), 2)
+            self.assertIn("skill:py-core/venv.md#quokka-alpha", capped[0])
+
+            # Prefix/stem fallback tags rows [SKILL~] / [CORPUS~]. Exact hits keep the plain tags.
+            out = search("dogfighting", "--source", "skill")
+            self.assertEqual(len(lines(out, "[SKILL~] skill:py-core/venv.md#dogfight-tuning")), 1, out)
+            self.assertNotIn("[SKILL] ", out)
+            self.assertNotIn("[CORPUS", out)
+            out = search("dogfight", "--source", "skill")
+            self.assertEqual(len(lines(out, "[SKILL]  skill:py-core/venv.md#dogfight-tuning")), 1, out)
+            self.assertNotIn("[SKILL~]", out)
+            out = search("shooter", "--source", "corpus")
+            self.assertEqual(len(lines(out, "[CORPUS~] corpus:shoot-loop-stall")), 1, out)
+            self.assertNotIn("[CORPUS] ", out)
+            out = search("shoot", "--source", "corpus")
+            self.assertEqual(len(lines(out, "[CORPUS] corpus:shoot-loop-stall")), 1, out)
+            self.assertNotIn("[CORPUS~]", out)
+            out = search("dogfighting", "shooter")
+            self.assertIn("[SKILL~] skill:py-core/venv.md#dogfight-tuning", out)
+            self.assertIn("[CORPUS~] corpus:shoot-loop-stall", out)
+            # Exact AND/OR hits across either source always beat prefix-only fallback under tight --limit.
+            out = search("dogfighting", "shoot", "--limit", "1")
+            self.assertIn("[CORPUS] corpus:shoot-loop-stall", out)
+            self.assertNotIn("[SKILL~]", out)
+
+            # Wildcard and punctuation queries fail or succeed cleanly without FTS5 syntax errors.
+            for unsafe_opts, unsafe_q, expect_ok in (
+                ([], ["*"], False),
+                ([], ['"*"'], False),
+                (["--source", "skill"], ['dogfighting*"'], True),
+                (["--source", "corpus"], ['"', "*", "NEAR(shooter"], True),
+            ):
+                res = run_cli(ENGINE, ["search", *unsafe_opts, "--", *unsafe_q], env=env)
+                self.assertNotIn("OperationalError", res.stderr + res.stdout, unsafe_q)
+                self.assertNotIn("Traceback", res.stderr, unsafe_q)
+                self.assertNotIn("invalid search query", res.stderr, unsafe_q)
+                if expect_ok:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                else:
+                    self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("[SKILL~]", search("--source", "skill", "--", 'dogfighting*"'))
+
+            # --source skill with zero skill hits prints the matching corpus rows.
+            out = search("externally-managed-environment", "--source", "skill")
+            self.assertNotIn("[SKILL", out)
+            self.assertIn("no skill sections matched. corpus matches:", out)
+            self.assertIn("[CORPUS] corpus:unaudited-pip-break-system", out)
+            self.assertNotIn("no matches.", out)
+            self.assertLess(out.index("no skill sections matched"), out.index("[CORPUS]"))
+            out = search("shooter", "--source", "skill")
+            self.assertIn("no skill sections matched. corpus matches:", out)
+            self.assertIn("[CORPUS~] corpus:shoot-loop-stall", out)
+            # A skill hit suppresses the corpus fallback, and no hit anywhere keeps the generic message.
+            out = search("narwhal", "--source", "skill")
+            self.assertNotIn("corpus matches:", out)
+            self.assertNotIn("[CORPUS", out)
+            out = search("zzzqqqxx", "--source", "skill")
+            self.assertNotIn("corpus matches:", out)
+            self.assertIn("no matches.", out)
+
+            # --source corpus with zero corpus hits reports the skill section count.
+            out = search("narwhal", "--source", "corpus")
+            self.assertIn("no corpus matches; 1 skill section(s) match without --source.", out)
+            self.assertNotIn("[SKILL", out)
+            self.assertNotIn("no matches.", out)
+            out = search("quokka", "wombat", "--source", "corpus")
+            self.assertIn("no corpus matches; 3 skill section(s) match without --source.", out)
+            out = search("zzzqqqxx", "--source", "corpus")
+            self.assertNotIn("skill section(s)", out)
+            self.assertIn("no matches.", out)
+
     def test_provenance_unicode_search_flags_and_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

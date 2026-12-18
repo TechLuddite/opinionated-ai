@@ -358,34 +358,75 @@ def query_tokens(text):
 
 
 def fts_match_expr(tokens, op="OR"):
-    if not tokens:
+    cleaned = [t.replace("\x00", "") for t in tokens]
+    cleaned = [t for t in cleaned if t]
+    if not cleaned:
         return None
-    return f" {op} ".join('"' + t.replace('"', '""') + '"' for t in tokens)
+    return f" {op} ".join('"' + t.replace('"', '""') + '"' for t in cleaned)
 
 
-def query_fts_ranked(conn, sql_template, tokens, extra_params, limit):
-    """Try strict AND first for multi-token queries, then top up with OR."""
+PREFIX_MIN_STEM = 4
+PREFIX_MAX_TERMS = 6
+_PREFIX_SUFFIXES = ("ings", "ing", "ers", "er", "es", "s")
+
+
+def prefix_terms(tokens):
+    """Lowercase alphanumeric stems for the prefix fallback, in query order without duplicates."""
+    terms = []
+    for tok in tokens:
+        for term in re.findall(r"[^\W_]+", tok.lower()):
+            for suffix in _PREFIX_SUFFIXES:
+                if term.endswith(suffix) and len(term) - len(suffix) >= PREFIX_MIN_STEM:
+                    term = term[: -len(suffix)]
+                    break
+            if len(term) >= PREFIX_MIN_STEM and term not in terms:
+                terms.append(term)
+                if len(terms) >= PREFIX_MAX_TERMS:
+                    return terms
+    return terms
+
+
+def fts_prefix_expr(tokens):
+    terms = prefix_terms(tokens)
+    if not terms:
+        return None
+    return " OR ".join(f'"{t}"*' for t in terms)
+
+
+def query_fts_ranked(conn, sql_template, tokens, extra_params, limit, *, prefix_fallback=False):
+    """Try strict AND first for multi-token queries, then top up with OR.
+
+    Returns (rows, used_prefix). With prefix_fallback=True, an empty AND+OR result
+    is retried with fts_prefix_expr, and used_prefix is True when those rows are returned.
+    """
     if limit <= 0:
-        return []
+        return [], False
     seen = set()
     rows = []
     if len(tokens) >= 2:
         and_expr = fts_match_expr(tokens, "AND")
-        for r in conn.execute(sql_template, [and_expr, *extra_params, limit]):
-            key = r[0]
-            if key not in seen:
-                seen.add(key)
-                rows.append(r)
+        if and_expr:
+            for r in conn.execute(sql_template, [and_expr, *extra_params, limit]):
+                key = r[0]
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(r)
     if len(rows) < limit:
         or_expr = fts_match_expr(tokens, "OR")
-        for r in conn.execute(sql_template, [or_expr, *extra_params, limit]):
-            key = r[0]
-            if key not in seen:
-                seen.add(key)
-                rows.append(r)
-                if len(rows) >= limit:
-                    break
-    return rows
+        if or_expr:
+            for r in conn.execute(sql_template, [or_expr, *extra_params, limit]):
+                key = r[0]
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(r)
+                    if len(rows) >= limit:
+                        break
+    if not rows and prefix_fallback:
+        prefix_expr = fts_prefix_expr(tokens)
+        if prefix_expr:
+            rows = conn.execute(sql_template, [prefix_expr, *extra_params, limit]).fetchall()
+            return rows, bool(rows)
+    return rows, False
 
 
 def _check_safe_ancestry(dpath, label="directory"):
@@ -3271,36 +3312,61 @@ def cmd_search(args):
     remaining = max(0, args.limit - printed)
     skill_limit = remaining if source == "skill" else min(remaining, max(1, args.limit // 2))
 
+    skill_sql = (
+        f"SELECT s.section_id, s.*, bm25(skill_sections_fts, {','.join(str(w) for w in SECTION_WEIGHTS)}) AS rank "
+        "FROM skill_sections_fts f JOIN skill_sections s ON s.section_id = f.section_id "
+        "WHERE skill_sections_fts MATCH ? ORDER BY rank LIMIT ?"
+    )
+    corpus_fts_head = (
+        f"SELECT p.id, p.*, bm25(problems_fts, {','.join(str(w) for w in PROBLEM_WEIGHTS)}) AS rank "
+        "FROM problems_fts f JOIN problems p ON p.id = f.problem_id "
+        "WHERE problems_fts MATCH ?"
+    )
+
+    def print_corpus_row(r, used_prefix):
+        flags = []
+        if r["danger"]:
+            flags.append("DANGER")
+        if r["audit_status"] not in ("ok", "corrected"):
+            flags.append("UNAUDITED")
+        else:
+            flags.append(f"audit:{_s1(r['audit_status'])}")
+        checked_parts = (r["checked_against"] or "").split()
+        if checked_parts:
+            flags.append(f"checked:{_s1(checked_parts[0])}")
+        if r["severity"]:
+            flags.append(_s1(r["severity"]))
+        title = _s1(r["title"] or first_line(r["symptom"], 90))
+        tag = "[CORPUS~]" if used_prefix else "[CORPUS]"
+        print(f"{tag} corpus:{_s1(r['slug'])}  [{' | '.join(flags)}] {title}")
+
+    def print_skill_row(r, used_prefix):
+        skill_tag = "[SKILL~]" if used_prefix else "[SKILL] "
+        print(f"{skill_tag} {_s1(r['section_id'])}  ({_s1(r['skill_name'])}/{_s1(r['filename'])}) {_s1(r['heading'])}")
+
+    skill_rows = []
+    skill_prefix = False
     if want_skills and skill_limit > 0:
-        sql = (
-            f"SELECT s.section_id, s.*, bm25(skill_sections_fts, {','.join(str(w) for w in SECTION_WEIGHTS)}) AS rank "
-            "FROM skill_sections_fts f JOIN skill_sections s ON s.section_id = f.section_id "
-            "WHERE skill_sections_fts MATCH ? ORDER BY rank LIMIT ?"
-        )
         try:
-            skill_rows = []
-            if len(tokens) >= 2:
-                skill_rows = conn.execute(sql, (fts_match_expr(tokens, "AND"), skill_limit)).fetchall()
-            if not skill_rows and (source == "skill" or len(tokens) < 2):
-                skill_rows = conn.execute(sql, (match, skill_limit)).fetchall()
+            skill_rows, skill_prefix = query_fts_ranked(
+                conn,
+                skill_sql,
+                tokens,
+                [],
+                skill_limit,
+                prefix_fallback=(not want_corpus),
+            )
         except sqlite3.OperationalError as exc:
             _die(f"invalid search query: {exc}")
-        for r in skill_rows:
-            if printed >= args.limit:
-                break
-            print(f"[SKILL]  {_s1(r['section_id'])}  ({_s1(r['skill_name'])}/{_s1(r['filename'])}) {_s1(r['heading'])}")
-            printed += 1
 
     # 4. Upstream troubleshooting corpus.
-    corpus_limit = max(0, args.limit - printed)
-    if want_corpus and corpus_limit > 0:
-        where, params = [], []
+    # Run exact AND/OR corpus matching before allowing prefix-only skill hits to consume --limit.
+    corpus_rows = []
+    corpus_prefix = False
+    corpus_where, corpus_params = [], []
+    if want_corpus:
         if match:
-            sql_head = (
-                f"SELECT p.id, p.*, bm25(problems_fts, {','.join(str(w) for w in PROBLEM_WEIGHTS)}) AS rank "
-                "FROM problems_fts f JOIN problems p ON p.id = f.problem_id "
-                "WHERE problems_fts MATCH ?"
-            )
+            sql_head = corpus_fts_head
             order = "ORDER BY rank"
         else:
             sql_head = "SELECT p.id, p.*, 0 AS rank FROM problems p"
@@ -3309,45 +3375,100 @@ def cmd_search(args):
                 "WHEN 'medium' THEN 2 ELSE 3 END, p.slug"
             )
         if args.category:
-            where.append("p.category = ?")
-            params.append(args.category)
+            corpus_where.append("p.category = ?")
+            corpus_params.append(args.category)
         for t in args.tag:
-            where.append("EXISTS (SELECT 1 FROM problem_tags pt WHERE pt.problem_id = p.id AND pt.tag = ?)")
-            params.append(t.lower())
-        sql = sql_head
-        if where:
-            sql += (" AND " if match else " WHERE ") + " AND ".join(where)
-        sql += f" {order} LIMIT ?"
+            corpus_where.append("EXISTS (SELECT 1 FROM problem_tags pt WHERE pt.problem_id = p.id AND pt.tag = ?)")
+            corpus_params.append(t.lower())
+        corpus_sql = sql_head
+        if corpus_where:
+            corpus_sql += (" AND " if match else " WHERE ") + " AND ".join(corpus_where)
+        corpus_sql += f" {order} LIMIT ?"
+        exact_corpus_cap = max(0, remaining - (len(skill_rows) if not skill_prefix else 0))
+        if exact_corpus_cap > 0:
+            try:
+                if match:
+                    corpus_rows, corpus_prefix = query_fts_ranked(
+                        conn,
+                        corpus_sql,
+                        tokens,
+                        corpus_params,
+                        exact_corpus_cap,
+                        prefix_fallback=(not want_skills),
+                    )
+                else:
+                    corpus_rows = conn.execute(corpus_sql, [*corpus_params, exact_corpus_cap]).fetchall()
+            except sqlite3.OperationalError as exc:
+                _die(f"invalid search query: {exc}")
+
+    if want_skills and want_corpus and (remaining - len(skill_rows) - len(corpus_rows)) > 0:
+        free_slots = remaining - len(skill_rows) - len(corpus_rows)
+        if not skill_rows and skill_limit > 0 and free_slots > 0:
+            p_skill = fts_prefix_expr(tokens)
+            if p_skill:
+                try:
+                    skill_rows = conn.execute(skill_sql, [p_skill, min(skill_limit, free_slots)]).fetchall()
+                    skill_prefix = bool(skill_rows)
+                    free_slots -= len(skill_rows)
+                except sqlite3.OperationalError as exc:
+                    _die(f"invalid search query: {exc}")
+        if not corpus_rows and free_slots > 0 and match:
+            p_corpus = fts_prefix_expr(tokens)
+            if p_corpus:
+                try:
+                    corpus_rows = conn.execute(corpus_sql, [p_corpus, *corpus_params, free_slots]).fetchall()
+                    corpus_prefix = bool(corpus_rows)
+                except sqlite3.OperationalError as exc:
+                    _die(f"invalid search query: {exc}")
+
+    for r in skill_rows:
+        if printed >= args.limit:
+            break
+        print_skill_row(r, skill_prefix)
+        printed += 1
+
+    # --source skill with no skill hits: print corpus hits for the same query.
+    if source == "skill" and want_skills and not skill_rows and printed == 0:
         try:
-            if match:
-                corpus_rows = query_fts_ranked(conn, sql, tokens, params, corpus_limit)
-            else:
-                corpus_rows = conn.execute(sql, [*params, corpus_limit]).fetchall()
+            fb_rows, fb_prefix = query_fts_ranked(
+                conn, corpus_fts_head + " ORDER BY rank LIMIT ?", tokens, [], args.limit, prefix_fallback=True
+            )
         except sqlite3.OperationalError as exc:
             _die(f"invalid search query: {exc}")
-        for r in corpus_rows:
-            if printed >= args.limit:
-                break
-            flags = []
-            if r["danger"]:
-                flags.append("DANGER")
-            if r["audit_status"] not in ("ok", "corrected"):
-                flags.append("UNAUDITED")
-            else:
-                flags.append(f"audit:{_s1(r['audit_status'])}")
-            checked_parts = (r["checked_against"] or "").split()
-            if checked_parts:
-                flags.append(f"checked:{_s1(checked_parts[0])}")
-            if r["severity"]:
-                flags.append(_s1(r["severity"]))
-            title = _s1(r["title"] or first_line(r["symptom"], 90))
-            print(f"[CORPUS] corpus:{_s1(r['slug'])}  [{' | '.join(flags)}] {title}")
-            printed += 1
+        if fb_rows:
+            print("no skill sections matched. corpus matches:")
+            for r in fb_rows:
+                if printed >= args.limit:
+                    break
+                print_corpus_row(r, fb_prefix)
+                printed += 1
+
+    for r in corpus_rows:
+        if printed >= args.limit:
+            break
+        print_corpus_row(r, corpus_prefix)
+        printed += 1
+
+    # --source corpus with no hits: report how many skill sections the same query matches.
+    skill_hint_shown = False
+    if source == "corpus" and printed == 0 and match and not args.category and not args.tag:
+        count_sql = "SELECT COUNT(*) FROM skill_sections_fts WHERE skill_sections_fts MATCH ?"
+        try:
+            n_skill = conn.execute(count_sql, (match,)).fetchone()[0]
+            prefix_expr = fts_prefix_expr(tokens)
+            if not n_skill and prefix_expr:
+                n_skill = conn.execute(count_sql, (prefix_expr,)).fetchone()[0]
+        except sqlite3.OperationalError as exc:
+            _die(f"invalid search query: {exc}")
+        if n_skill:
+            print(f"no corpus matches; {n_skill} skill section(s) match without --source.")
+            skill_hint_shown = True
 
     if printed == 0 and banner_overrides_shown == 0:
-        print("no matches. Try fewer words or drop --source/--category/--tag.")
+        if not skill_hint_shown:
+            print("no matches. Try fewer words or drop --source/--category/--tag.")
     else:
-        if printed == 0:
+        if printed == 0 and not skill_hint_shown:
             print("no matching upstream or local FTS results.")
         print(f"\nNext: {cli} get <id> | {cli} skill <name> [topic] | {cli} asset --list")
 
