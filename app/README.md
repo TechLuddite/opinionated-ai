@@ -1,33 +1,49 @@
 # Opinionated AI (Desktop App)
 
-Standalone C++ and Qt 6 Quick desktop interface for browsing read-only Opinionated AI knowledge packs (`upstream.db`), managing writable local SQLite entries (`local.db`, covering `override`, `device`, `env`, and `logbook`), creating linked overrides, clones, and notes from upstream records, and running hash/integrity checks and upstream updates.
+Standalone C++17 and Qt 6 (6.9+) Quick desktop interface for browsing read-only Opinionated AI knowledge packs (`upstream.db`), managing writable local SQLite entries (`local.db`, covering `override`, `device`, `env`, and `logbook`), inspecting four-tier installed skill audits, reviewing observed mirror drift diffs, and creating or cleaning up custom user packs.
 
-Follows Omarchy's active theme (`colors.toml`, light and dark), Hyprland corner rounding, and language settings live, and supports multiple registered dual-DB packs via `~/.local/share/opinionated/registry.db` (auto-discovering packs from `$OPINIONATED_UPSTREAM_DB`, `$TDOS_UPSTREAM_DB`, and `~/.agents/skills/*/data/upstream.db`).
+Follows Omarchy's active theme (`~/.local/state/omarchy/current/theme/colors.toml`, `theme/shell.toml`, light and dark), Hyprland corner rounding, and language settings live (`en.json` and `da.json`), and supports multiple registered dual-DB packs via `~/.local/share/opinionated/registry.db` (auto-discovering packs from `$OPINIONATED_UPSTREAM_DB` and `~/.agents/skills/*/data/upstream.db` on startup when `registry.db` has no registered packs).
 
-## Build, test, and install locally
+## Build, Test, and Install Locally
 
 ```sh
-cd app
-./bin/test
-cmake --install build --prefix ~/.local
+(cd app && ./bin/test -V)
+cmake --install app/build --prefix ~/.local
 ```
 
 Launch from the app launcher (`Opinionated AI`) or from a terminal:
 
 ```sh
 opinionated                        # open default active pack
-opinionated --pack <pack-id>       # open a specific registered pack
+opinionated --pack "$PACK_ID"      # open a specific registered pack
+opinionated --tab upstream         # open directly on Upstream (RO)
+opinionated --tab local            # open directly on Local (RW)
 opinionated --tab maintenance      # open directly on Maintenance
+opinionated --tab audit            # open directly on Skills Audit
+opinionated --tab drift            # open directly on Skills Audit -> Observed Drift
 ```
 
-## Keyboard shortcuts
+## Views and Features
+
+1. **Upstream (RO) (`1`)**: Search read-only `upstream.db` records (FTS5 full-text search for corpus records, case-insensitive substring matching on metadata for skills and composite `skill/filename` names for assets). Toggle between Rendered and Raw views for Markdown tables, blockquotes, links, and syntax-highlighted fenced code blocks (supporting shell, Python, C/C++, QML, JS/TS, Go, Rust, SQL, JSON/JSONC, YAML/TOML/INI/Hyprland configs, unified diffs, markup, and CSS), and create linked overrides, clones, or notes directly into `local.db`.
+2. **Local (RW) (`2`)**: Create, edit, archive, restore, and delete `override`, `device`, `env`, and `logbook` entries in `local.db` with optimistic concurrency checks, Markdown preview, and `source_slug` linking back to upstream or observed entries.
+3. **Maintenance (`3`)**: Inspect pack integrity and SHA-256 digests, refresh the host device snapshot, run upstream update checks and rebuilds, install skill routers, register existing packs, and unregister packs from `registry.db`.
+4. **Skills Audit (`4`)**:
+   - **Skills sub-tab**: Scans installed agent skill roots read-only across `managed-opinionated`, `user-actionable`, `os-stock`, and `plugin-managed` / `vendor-builtin` tiers, creates custom user packs (`+ New Pack`), and previews Luddite Scout checks and imports standalone skills (`Import Skill to Pack`, automatically passing `source_sha256` on apply).
+   - **Observed Drift sub-tab**: Syncs read-only snapshots into the headless `installed-skills` pack, compares live installed Markdown skill trees against `snapshot-manifest.json`, lists summary entries for added or removed skills, highlights active overrides needing review, and displays colorized unified diffs per changed file for modified skills.
+   - **Cleanup sub-tab**: Previews reversible displacement plans, applies cleanup with verified `plan_sha256` digests to create a backup `manifest.json`, and restores displaced backups (`Restore Last Batch`).
+
+## Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Switch between Upstream (RO), Local (RW), and Maintenance |
-| `/` or `Ctrl+K` | Focus the search field |
-| `Up` / `Down` | Move through the active list |
+| `1` / `2` / `3` / `4` | Switch between Upstream (RO), Local (RW), Maintenance, and Skills Audit |
+| `/` or `Ctrl+K` | Focus the search or audit filter field |
+| `Up` / `Down` | Move through the active Upstream or Local list |
 | `Ctrl+N` | Create a new local entry |
 | `Ctrl+S` | Save the active local entry |
+| `Esc` | Cancel a draft or close the compact detail view |
 | `?` or `F1` | Show the shortcuts popup |
 | `Q` or `Ctrl+Q` | Quit |
+
+See [the repository README](../README.md) for architecture details and [skillpack/README.md](../skillpack/README.md) for CLI engine documentation.

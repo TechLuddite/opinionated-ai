@@ -4,6 +4,10 @@ __pycache__/
 *.db.tmp
 .*.db.*.tmp
 .stage-upstream.*.db
+.stage-observed.*/
+.stage-import-*/
+.pack-init.lock
+local.lock
 *-journal
 *-wal
 *-shm
