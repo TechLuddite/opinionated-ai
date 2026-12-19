@@ -14,7 +14,8 @@ probes) is read from upstream.db's meta table. Zero external dependencies
 """
 
 import argparse
-from bisect import bisect_left
+import base64
+from bisect import bisect_left, bisect_right
 import datetime
 import errno
 import fcntl
@@ -35,6 +36,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -2643,7 +2645,7 @@ def _is_valid_problem_source_url(url):
         or "@" in parsed.netloc
         or "\\" in parsed.netloc
         or "%" in parsed.netloc
-        or not _sanitize_strict_host(parsed.hostname)
+        or not _sanitize_strict_host(_raw_host_from_netloc(parsed.netloc))
         or (port is not None and port > 65535)
     ):
         return False
@@ -7689,12 +7691,81 @@ _STRICT_HOST_FORBIDDEN_CHARS = set('/\\?#@%&=,;()[]{}\'"<>\u3002\uff0e\uff61')
 _STRICT_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
+_UNICODE14_ASSIGNED_B85 = (
+    "c-mD|OK4q17(Vkq=6TM!H?N!Ao12@2o8Fk*q$aURn#9s)no<pFwKgcFptYh4H`$2=i>QTG#ELGg1"
+    "+fcP7TwrT?4ndf3SCI4B3i`9LQrufb)o1#H&*lvGjnGC=X~@1^Q^kb$gClO4mgRh0Vfe)##NZpmj"
+    "D*<aA6)NFo#}D!0Q?)^OFLD3cEmz2+_(vx`Y)F_J}R>x=h6;MkH&X#3CfN7yv8)tjh_V`~xOM#9+"
+    "1j-trq|(XS}C{I&%JOrlCk5>=!KC@{qxOiWVf)TvmPpn%akS{1#bq-DEW`!4!hml!2B4pbg3rXc2"
+    "9z_QG3)Ggr>)RZtw6k{AhHpkUQj7iWfV+lz{Mu#}K1a)pe9dbw;AB&1k@b{Qcgc9*K=>z|+a@Z{6"
+    "4(zA0*^i8GGOgGy-|aiHn1;#@qBG8v&59k>i=hUA11B_sls36+JZ-^kP(?2~8P=xmrj4-b7AU6$J"
+    "Br?o>eooTZjf#yUTihoB$;K%(2f!F!w|3nDGd|{iYFAm&J|yJHOGGV8uVBz`B|$9-Co20+tGR%R<"
+    "i4=H}F>2k4N+<9EAI`jqvjiie~&*&~;w9D@wO8D$kQMvu@D^vzqqNGI$<<8J`JWN6O+s^5a&71wJ"
+    "YVK6@Z5@dW>}3!fO)8R;@abR%z`Y5Ndy+9rb|W(wK?<?dgIT)L>J<wOW2ZUSL|vd9(WnAM-wz+-e"
+    "k4w+1hKc}iRQS9Zq@6)5Y4~95vo>3CC&UGGkccek!iA3}3^R5rTcLh^s7y-MRC00{-mS72%oSl>q"
+    "dVnfA**?o1I4LV5*H%SfXRX~j*x=x&sfra{wwUSr_H3TYr|h_M??6o)0;+q4-AH$NxVNk1mnEs4A"
+    ";BK&%qD1a4Sxta(l%)BXpu$o@n&8-ga0iDaIqXB*|ipm(n<9&Q2&xdP}8`fzAJSm?VK}iwt_jAE~"
+    "tga_GLzDz=(05)M4;$$>2Ep>XO@+?>R1%7=tWSsb3;wdt;0yMewb2hGia-&eolWo;8&eC-XPV<4*"
+    "ylm(|tINAhzP?5F*o(1o3AWNYB~UT~%lIV=Vz`F85|_xYhCdwH`hZl_cgZr<*$yQckd5nHEu8#W3"
+    "p-3ffY{YjmYwGPdVp>Ztv)h)lN(7;Qow0K%|WDokD<LUv}9UqeT%s>!?G;EV%GBWoHT0$A&!ZpCN"
+    "fET$)kbh=t-zg16YytPV8Y3Yft4mO8pVP^=PK%W=20l_)7`=-{bV~1BzVou+TM<Dbcke_+s>md~U"
+    "QO`N{;d{Q@hI5Rb5NAWi=a5IUWO(=n&ndPIShq&)m$}ivX#o>)9MSO3zX7owqm8Yi-Bha>S5O><h"
+    "TY|h9sZ%Rq~pHlh;T4QwnAp?nV2}RTx|wus0MQ8!x;!|5nc#`aWD~od2?!^dCB=epRphfq(vmvHu"
+    "M<8IXJ"
+)
+_UNICODE14_ASSIGNED_RANGES = None
+
+
+def _load_unicode14_assigned_ranges():
+    """Decode the Unicode 14.0.0 assigned codepoint ranges (U+0080..U+10FFFF)."""
+    global _UNICODE14_ASSIGNED_RANGES
+    raw = zlib.decompress(base64.b85decode(_UNICODE14_ASSIGNED_B85))
+    starts = []
+    ends = []
+    idx = 0
+    prev = 0
+    n = len(raw)
+    while idx < n:
+        vals = []
+        for _ in range(2):
+            val = 0
+            shift = 0
+            while True:
+                b = raw[idx]
+                idx += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            vals.append(val)
+        start = prev + vals[0]
+        end = start + vals[1]
+        starts.append(start)
+        ends.append(end)
+        prev = end
+    _UNICODE14_ASSIGNED_RANGES = (tuple(starts), tuple(ends))
+    return _UNICODE14_ASSIGNED_RANGES
+
+
+def _is_unicode14_assigned(cp):
+    """Return True if cp is assigned in Unicode 14.0.0 (matching Qt QChar::Unicode_14_0)."""
+    if cp < 0x80:
+        return cp >= 0
+    ranges = _UNICODE14_ASSIGNED_RANGES
+    if ranges is None:
+        ranges = _load_unicode14_assigned_ranges()
+    starts, ends = ranges
+    idx = bisect_right(starts, cp) - 1
+    return idx >= 0 and cp <= ends[idx]
+
+
 def _is_forbidden_host_label_char(ch):
     cp = ord(ch)
     if cp < 0x80:
         return not (0x30 <= cp <= 0x39 or 0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A or cp == 0x2D)
     cat = unicodedata.category(ch)
     if cat in ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp", "Zs"):
+        return True
+    if not _is_unicode14_assigned(cp):
         return True
     if (
         (0xFE00 <= cp <= 0xFE0F)
@@ -7732,8 +7803,15 @@ def _uts46_map_host_label(lbl):
     )
 
 
+def _host_label_bidi_dir(ch):
+    # U+1171E changed from NSM (Unicode 14.0-15.1) to L (Unicode 16.0+).
+    if ord(ch) == 0x1171E:
+        return "L"
+    return unicodedata.bidirectional(ch)
+
+
 def _is_valid_host_label_bidi(lbl):
-    dirs = [unicodedata.bidirectional(ch) for ch in lbl]
+    dirs = [_host_label_bidi_dir(ch) for ch in lbl]
     if not any(d in ("R", "AL", "AN") for d in dirs):
         return True
     if dirs[0] in ("R", "AL"):
@@ -7743,6 +7821,14 @@ def _is_valid_host_label_bidi(lbl):
             return False
         return dirs[-1] in ("R", "AL")
     return False
+
+
+def _raw_host_from_netloc(netloc):
+    host_port = netloc.rsplit("@", 1)[-1]
+    if host_port.startswith("["):
+        end = host_port.find("]")
+        return host_port[1:end] if end >= 0 else ""
+    return host_port.partition(":")[0]
 
 
 def _sanitize_strict_host(host):
@@ -7785,29 +7871,28 @@ def _sanitize_strict_host(host):
             albl = norm_lbl.lower()
             if not _STRICT_HOST_LABEL_RE.fullmatch(albl):
                 return ""
-            if host_has_non_ascii:
-                try:
-                    mapped_lbl = albl[4:].encode("ascii").decode("punycode")
-                except UnicodeError:
-                    return ""
-                if (
-                    not mapped_lbl
-                    or not any(ord(c) >= 0x80 for c in mapped_lbl)
-                    or mapped_lbl != _uts46_map_host_label(mapped_lbl)
-                    or mapped_lbl.startswith("-")
-                    or mapped_lbl.endswith("-")
-                    or unicodedata.category(mapped_lbl[0]).startswith("M")
-                    or any(_is_forbidden_host_label_char(ch) for ch in mapped_lbl)
-                    or not _is_valid_host_label_bidi(mapped_lbl)
-                ):
-                    return ""
-                try:
-                    re_albl = "xn--" + mapped_lbl.encode("punycode").decode("ascii")
-                    u16 = mapped_lbl.encode("utf-16-be")
-                except UnicodeError:
-                    return ""
-                if re_albl != albl or (len(u16) >= 8 and u16[4:8] == b"\x00-\x00-"):
-                    return ""
+            try:
+                mapped_lbl = albl[4:].encode("ascii").decode("punycode")
+            except (UnicodeError, OverflowError):
+                return ""
+            if (
+                not mapped_lbl
+                or not any(ord(c) >= 0x80 for c in mapped_lbl)
+                or mapped_lbl != _uts46_map_host_label(mapped_lbl)
+                or mapped_lbl.startswith("-")
+                or mapped_lbl.endswith("-")
+                or unicodedata.category(mapped_lbl[0]).startswith("M")
+                or any(_is_forbidden_host_label_char(ch) for ch in mapped_lbl)
+                or not _is_valid_host_label_bidi(mapped_lbl)
+            ):
+                return ""
+            try:
+                re_albl = "xn--" + mapped_lbl.encode("punycode").decode("ascii")
+                u16 = mapped_lbl.encode("utf-16-be")
+            except (UnicodeError, OverflowError):
+                return ""
+            if re_albl != albl or (len(u16) >= 8 and u16[4:8] == b"\x00-\x00-"):
+                return ""
             ascii_lbls.append(albl)
         else:
             mapped_lbl = _uts46_map_host_label(raw_lbl)
@@ -7830,7 +7915,7 @@ def _sanitize_strict_host(host):
             if any(ord(c) >= 0x80 for c in mapped_lbl):
                 try:
                     albl = "xn--" + mapped_lbl.encode("punycode").decode("ascii")
-                except UnicodeError:
+                except (UnicodeError, OverflowError):
                     return ""
             else:
                 albl = mapped_lbl
@@ -7863,9 +7948,12 @@ def _sanitize_parsed_netloc_for_redaction(raw_netloc, host, port):
         return "<redacted>"
     has_pct = ("%" in host) or ("@" not in raw_netloc and "%" in raw_netloc)
     if not has_pct:
-        clean_host = _sanitize_strict_host(host)
+        raw_host = _raw_host_from_netloc(raw_netloc)
+        clean_host = _sanitize_strict_host(raw_host)
         if not clean_host:
             return "<redacted>"
+        if clean_host.isascii():
+            clean_host = clean_host.lower()
         return f"{clean_host}:{port}" if port else clean_host
     cur = host
     for _ in range(5):

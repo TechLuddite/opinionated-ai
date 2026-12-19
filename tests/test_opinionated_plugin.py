@@ -5278,6 +5278,41 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(st._sanitize_strict_host(bad_host), "", bad_host)
             self.assertFalse(st._is_valid_problem_source_url(f"https://{bad_host}/docs"), bad_host)
 
+    def test_unicode14_assigned_table_and_pre_lowercase_urls(self):
+        eng_spec = importlib.util.spec_from_file_location(
+            "opinionated_skillpack_engine", str(REPO_ROOT / "skillpack" / "engine.py")
+        )
+        eng = importlib.util.module_from_spec(eng_spec)
+        eng_spec.loader.exec_module(eng)
+        self.assertEqual(st._UNICODE14_ASSIGNED_B85, eng._UNICODE14_ASSIGNED_B85)
+        for bad_cp in (0x088F, 0xA7CB, 0xA7D2, 0x2EBF0):
+            self.assertFalse(st._is_unicode14_assigned(bad_cp), hex(bad_cp))
+        for ok_cp in (0x00DF, 0x0264, 0xA7D3, 0x100000):
+            self.assertTrue(st._is_unicode14_assigned(ok_cp), hex(ok_cp))
+        for bad_host in (
+            "\u088f.example",
+            "xn--7xb.example",
+            "XN--7XB.example",
+            "xn--7xb.é.example",
+            "\ua7cb.example",
+            "\ua7d2.example",
+            "\U0002ebf0.example",
+            "\U00100000.example",
+            "\u05d0\U0001171e\u05d0.example",
+        ):
+            self.assertEqual(st._sanitize_strict_host(bad_host), "", bad_host)
+            self.assertFalse(st._is_valid_problem_source_url(f"https://{bad_host}/docs"), bad_host)
+        for ok_url in (
+            "https://EXAMPLE.COM/docs",
+            "https://\u0264.example/docs",
+            "https://\ua7d3.example/docs",
+            "https://" + ("β" * 50) + "aΣΣΣ/docs",
+            "https://" + ("β" * 50) + "aΣΣΣ.example/docs",
+        ):
+            self.assertTrue(st._is_valid_problem_source_url(ok_url), ok_url)
+        with mock.patch("encodings.punycode.punycode_decode", side_effect=OverflowError("overflow")):
+            self.assertEqual(st._sanitize_strict_host("xn--bcher-kva.example"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

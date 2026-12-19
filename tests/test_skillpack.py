@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15603,6 +15604,80 @@ class SkillpackTests(unittest.TestCase):
         self.assertIn("iteration, polish, or bug-fix turns", md)
         self.assertIn("`DANGER` means the record documents a risk or side-effect", md)
         self.assertIn("`UNAUDITED` means the record awaits formal human audit", md)
+
+    def test_unicode14_assigned_table_parity_and_pre_lowercase_urls(self):
+        self.assertEqual(engine._UNICODE14_ASSIGNED_B85, build_upstream._UNICODE14_ASSIGNED_B85)
+        for mod in (engine, build_upstream):
+            for bad_cp in (0x088F, 0xA7CB, 0xA7D2, 0x2EBF0, 0x16126, 0xFDD0, 0xFFFF, 0x10FFFF, 0xE0000, 0x40000):
+                self.assertFalse(mod._is_unicode14_assigned(bad_cp), hex(bad_cp))
+            for ok_cp in (0x00DF, 0x0264, 0x05D0, 0x0661, 0xA7D3, 0x20BB7, 0x10428, 0x100000):
+                self.assertTrue(mod._is_unicode14_assigned(ok_cp), hex(ok_cp))
+            self.assertEqual(mod._sanitize_strict_host("\U00100000.example"), "")
+            for bad_host in (
+                "\u088f.example",
+                "xn--7xb.example",
+                "XN--7XB.example",
+                "xn--7xb.é.example",
+                "\ua7cb.example",
+                "\ua7d2.example",
+                "\U0002ebf0.example",
+                "\U00100000.example",
+                "\u05d0\U0001171e\u05d0.example",
+            ):
+                u = f"https://{bad_host}/docs"
+                self.assertEqual(mod._sanitize_strict_host(bad_host), "", bad_host)
+                if mod is engine:
+                    self.assertFalse(engine._is_valid_problem_source_url(u), bad_host)
+                else:
+                    with self.assertRaises(ValueError):
+                        build_upstream._validate_source_url(u, 1)
+            for ok_url in (
+                "https://EXAMPLE.COM/docs",
+                "https://\u0264.example/docs",
+                "https://\ua7d3.example/docs",
+                "https://" + ("β" * 50) + "aΣΣΣ/docs",
+                "https://" + ("β" * 50) + "aΣΣΣ.example/docs",
+            ):
+                if mod is engine:
+                    self.assertTrue(engine._is_valid_problem_source_url(ok_url), ok_url)
+                else:
+                    build_upstream._validate_source_url(ok_url, 1)
+        for bad_raw_u in ("https://\ua7cb.example/docs", "https://\ua7d2.example/docs"):
+            self.assertEqual(engine._redact_url_credentials(bad_raw_u), "https://<redacted>/docs", bad_raw_u)
+            self.assertEqual(build_upstream._redact_url_for_error(bad_raw_u), "<redacted invalid URL>", bad_raw_u)
+        sigma_u = "https://" + ("β" * 50) + "aΣΣΣ/docs"
+        red_sigma = engine._redact_url_credentials(sigma_u)
+        self.assertEqual(red_sigma, sigma_u)
+        self.assertTrue(engine._is_valid_problem_source_url(red_sigma))
+        self.assertEqual(build_upstream._redact_url_for_error(sigma_u), sigma_u)
+        with mock.patch.object(
+            build_upstream, "_sanitize_strict_host", wraps=build_upstream._sanitize_strict_host
+        ) as m_san:
+            build_upstream._validate_source_url("https://example.com/docs", 1)
+            self.assertEqual(m_san.call_count, 1)
+            m_san.reset_mock()
+            with self.assertRaises(ValueError):
+                build_upstream._validate_source_url("https://alpha_beta.example/docs", 1)
+            self.assertEqual(m_san.call_count, 1)
+            m_san.reset_mock()
+            with self.assertRaises(ValueError):
+                build_upstream._validate_source_url("https://example.com/docs?token=user:secret@host", 1)
+            self.assertEqual(m_san.call_count, 1)
+        with mock.patch("encodings.punycode.punycode_decode", side_effect=OverflowError("overflow")):
+            self.assertEqual(engine._sanitize_strict_host("xn--bcher-kva.example"), "")
+            self.assertEqual(build_upstream._sanitize_strict_host("xn--bcher-kva.example"), "")
+        ver = tuple(int(p) for p in unicodedata.unidata_version.split("."))
+        if ver == (14, 0, 0):
+            for cp in range(0x80, 0x110000):
+                self.assertEqual(
+                    engine._is_unicode14_assigned(cp),
+                    unicodedata.category(chr(cp)) != "Cn",
+                    hex(cp),
+                )
+        elif ver > (14, 0, 0):
+            for cp in range(0x80, 0x110000):
+                if engine._is_unicode14_assigned(cp):
+                    self.assertNotEqual(unicodedata.category(chr(cp)), "Cn", hex(cp))
 
 
 if __name__ == "__main__":

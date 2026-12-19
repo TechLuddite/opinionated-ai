@@ -59,7 +59,7 @@ Index read-only snapshots of vendor built-ins, OS stock symlinks, plugins, and s
 
 - **OS & Runtime Tools**: Linux (`/proc/self/fd` descriptor checks in the desktop backend), Bash, Git, Python 3.11 or newer (standard library only, zero external Python packages), and SQLite 3 with FTS5 (`unicode61` tokenizer).
 - **Build toolchain**: CMake 3.21 or newer and a C++17 compiler (`g++` or `clang++`, with `ninja` used automatically by `app/bin/build` when installed).
-- **Qt 6**: Qt 6.9 or newer (`backend.cpp` uses `QChar::Unicode_16_0`, verified on Qt 6.12.1) with components `Core`, `Gui`, `Network`, `Qml`, `Quick`, `QuickControls2`, `DBus`, `Sql`, and `Test`, plus the Qt SQLite driver and Qt Quick Controls / Layouts / Templates QML runtime modules.
+- **Qt 6**: Qt 6.9 or newer (`backend.cpp` pins `QChar::Unicode_14_0` for cross-runtime parity across Python 3.11+ and Qt 6.9+, CI targets Qt 6.9 through 6.12, verified locally on Qt 6.12.1) with components `Core`, `Gui`, `Network`, `Qml`, `Quick`, `QuickControls2`, `DBus`, `Sql`, and `Test`, plus the Qt SQLite driver and Qt Quick Controls / Layouts / Templates QML runtime modules.
 - **Optional integrations**: Omarchy theme and Hyprland shell environment (`~/.local/state/omarchy/current/theme/colors.toml`, `theme/shell.toml`, and `hyprctl`) for live palette, font, and corner radius matching, and Luddite Scout (`scout`) for pre-flight security checks before importing standalone skills.
 
 ## Architecture & Repository Layout
@@ -72,7 +72,7 @@ Index read-only snapshots of vendor built-ins, OS stock symlinks, plugins, and s
 
 ```text
 opinionated-ai/
-├── .github/workflows/  # CI workflow (Python unittest, Qt 6.9 offscreen build/test, diff check)
+├── .github/workflows/  # CI workflow (Python 3.11-3.15 unittest matrix, Qt 6.9-6.12 offscreen build/test matrix, diff check)
 ├── app/                # C++17 + Qt 6 Quick desktop application and offscreen tests
 ├── docs/
 │   ├── badges/         # Local SVG badges

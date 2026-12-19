@@ -2592,7 +2592,7 @@ bool isForbiddenHostLabelChar(uint cp) {
     if (cp < 0x80u)
         return !((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '-');
     const QChar::UnicodeVersion uv = QChar::unicodeVersion(cp);
-    if (uv == QChar::Unicode_Unassigned || uv > QChar::Unicode_16_0)
+    if (uv == QChar::Unicode_Unassigned || uv > QChar::Unicode_14_0)
         return true;
     switch (QChar::category(cp)) {
     case QChar::Other_Control:
@@ -2637,9 +2637,13 @@ bool isMarkCodePoint(uint cp) {
 }
 
 bool isValidHostLabelBidi(const QList<uint> &ucs4) {
+    auto bidiDir = [](uint cp) -> QChar::Direction {
+        // U+1171E changed from NSM (Unicode 14.0-15.1) to L (Unicode 16.0+).
+        return (cp == 0x1171Eu) ? QChar::DirL : QChar::direction(cp);
+    };
     bool hasBidiTrigger = false;
     for (const uint cp : ucs4) {
-        const QChar::Direction d = QChar::direction(cp);
+        const QChar::Direction d = bidiDir(cp);
         if (d == QChar::DirR || d == QChar::DirAL || d == QChar::DirAN) {
             hasBidiTrigger = true;
             break;
@@ -2647,13 +2651,13 @@ bool isValidHostLabelBidi(const QList<uint> &ucs4) {
     }
     if (!hasBidiTrigger)
         return true;
-    const QChar::Direction firstDir = QChar::direction(ucs4.first());
+    const QChar::Direction firstDir = bidiDir(ucs4.first());
     if (firstDir != QChar::DirR && firstDir != QChar::DirAL)
         return false;
     bool hasEN = false;
     bool hasAN = false;
     for (const uint cp : ucs4) {
-        const QChar::Direction d = QChar::direction(cp);
+        const QChar::Direction d = bidiDir(cp);
         switch (d) {
         case QChar::DirR:
         case QChar::DirAL:
@@ -2676,7 +2680,7 @@ bool isValidHostLabelBidi(const QList<uint> &ucs4) {
     }
     if (hasEN && hasAN)
         return false;
-    const QChar::Direction lastDir = QChar::direction(ucs4.last());
+    const QChar::Direction lastDir = bidiDir(ucs4.last());
     return lastDir == QChar::DirR || lastDir == QChar::DirAL;
 }
 
@@ -2744,15 +2748,30 @@ QString sanitizeStrictHost(const QString &host) {
         const QString &albl = asciiLbls.at(i);
         if (!labelRe.match(albl).hasMatch())
             return {};
-        if (hostHasNonAscii) {
-            const bool isXn = albl.startsWith(QLatin1String("xn--"), Qt::CaseInsensitive);
+        const bool isXn = albl.startsWith(QLatin1String("xn--"), Qt::CaseInsensitive);
+        if (hostHasNonAscii || isXn) {
+            const QString lowerAlbl = albl.toLower();
             const QString mappedLbl = isXn
-                ? QUrl::fromAce(albl.toLatin1(), QUrl::IgnoreIDNWhitelist)
+                ? QUrl::fromAce(lowerAlbl.toLatin1(), QUrl::IgnoreIDNWhitelist)
                 : albl;
             if (mappedLbl.isEmpty() || mappedLbl.startsWith(QLatin1Char('-')) || mappedLbl.endsWith(QLatin1Char('-')))
                 return {};
-            if (isXn && mappedLbl.startsWith(QLatin1String("xn--"), Qt::CaseInsensitive))
-                return {};
+            if (isXn) {
+                if (mappedLbl.startsWith(QLatin1String("xn--"), Qt::CaseInsensitive))
+                    return {};
+                bool hasNonAscii = false;
+                for (const QChar ch : mappedLbl) {
+                    if (ch.unicode() >= 0x80) {
+                        hasNonAscii = true;
+                        break;
+                    }
+                }
+                if (!hasNonAscii)
+                    return {};
+                const QByteArray reAce = QUrl::toAce(mappedLbl);
+                if (reAce.isEmpty() || QString::fromLatin1(reAce).compare(lowerAlbl, Qt::CaseInsensitive) != 0)
+                    return {};
+            }
             const QList<uint> mappedUcs4 = mappedLbl.toUcs4();
             if (mappedUcs4.isEmpty() || isMarkCodePoint(mappedUcs4.first()))
                 return {};
@@ -2858,6 +2877,7 @@ QStringList urlPercentDecodeVariants(const QString &text, int maxRounds = 16) {
 struct SplitUrlParts {
     QString scheme;
     QString netloc;
+    QString rawHostname;
     QString hostname;
     int port = -1;
     bool hasUsernameOrPassword = false;
@@ -2939,6 +2959,7 @@ bool splitRawUrl(const QString &raw, SplitUrlParts *out) {
         const QHostAddress addr(candidate);
         if (addr.protocol() != QAbstractSocket::IPv6Protocol)
             return false;
+        p.rawHostname = candidate;
         p.hostname = candidate.toLower();
         const QString after = hostPort.mid(closeIdx + 1);
         if (!after.isEmpty()) {
@@ -2954,10 +2975,12 @@ bool splitRawUrl(const QString &raw, SplitUrlParts *out) {
         if (colonIdx >= 0) {
             if (hostPort.indexOf(QLatin1Char(':'), colonIdx + 1) >= 0)
                 return false;
-            p.hostname = hostPort.left(colonIdx).toLower();
+            p.rawHostname = hostPort.left(colonIdx);
+            p.hostname = p.rawHostname.toLower();
             if (!parsePortStr(hostPort.mid(colonIdx + 1), &p.port))
                 return false;
         } else {
+            p.rawHostname = hostPort;
             p.hostname = hostPort.toLower();
         }
     }
@@ -3259,7 +3282,7 @@ bool isValidProblemSourceUrl(const QString &url) {
         || parsed.netloc.contains(QLatin1Char('@'))
         || parsed.netloc.contains(QLatin1Char('\\'))
         || parsed.netloc.contains(QLatin1Char('%'))
-        || sanitizeStrictHost(parsed.hostname).isEmpty()) {
+        || sanitizeStrictHost(parsed.rawHostname).isEmpty()) {
         return false;
     }
     for (const QString &pv : urlPercentDecodeVariants(parsed.path)) {
