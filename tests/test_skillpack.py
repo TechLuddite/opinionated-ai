@@ -15583,6 +15583,18 @@ class SkillpackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_upstream._validate_source_url(u, 1)
 
+    def test_render_core_skill_requires_full_read_through_and_explains_badges(self):
+        pack = _sample_pack()
+        md = render_pack.render_core_skill(pack)
+        self.assertIn("Stage 1 (search)", md)
+        self.assertIn("Stage 2 (read in full)", md)
+        self.assertIn('"$OP_PYTHON" get <id>', md)
+        self.assertIn('"$OP_PYTHON" skill <name> <topic>', md)
+        self.assertIn("never truncate CLI output with `head`, `tail`, or slicing", md)
+        self.assertIn("iteration, polish, or bug-fix turns", md)
+        self.assertIn("`[DANGER]` means the record documents a risk or side-effect", md)
+        self.assertIn("`[UNAUDITED]` means the record awaits formal human audit", md)
+
 
 if __name__ == "__main__":
     unittest.main()

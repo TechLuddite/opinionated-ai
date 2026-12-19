@@ -126,7 +126,11 @@ def render_core_skill(pack):
         "",
         f"## Step 1 (mandatory): fetch the matching guide via `{cli_name}` first",
         "",
-        f"Before acting on a task or debugging a failure, run the matching `{cli_name}` command below:",
+        f"Before acting on a task or debugging a failure, run a two-stage `{cli_name}` lookup:",
+        "",
+        f'1. **Stage 1 (search):** Run the matching `{cli_name}` search or dispatch command below for the task\'s core domain, mechanics, controls, or failure modes.',
+        f'2. **Stage 2 (read in full):** After every `search`, run `"{ "$" + cli_var }" get <id>` (for `[CORPUS]` hits) or `"{ "$" + cli_var }" skill <name> <topic>` (for `[SKILL]` hits) on the top 2 to 4 relevant results before writing code. Do not treat one-line search titles as sufficient, and never truncate CLI output with `head`, `tail`, or slicing.',
+        f'3. **Follow-up turns & failures:** Re-query `"{ "$" + cli_var }"` on iteration, polish, or bug-fix turns before editing existing code, and run `"{ "$" + cli_var }" search "<symptom>" --source corpus` (followed by `get <id>`) whenever a test, render, or runtime check fails.',
         "",
         "| Task | Command |",
         "| --- | --- |",
@@ -166,6 +170,10 @@ def render_core_skill(pack):
         (
             "- Corpus records carry `audit_status`, `checked_against`, and `danger` warnings. "
             f"Never strip or soften those warnings (`{cli_name} get <id> -v` prints full audit notes and sources)."
+        ),
+        (
+            "- Search line badges are caveats, not reasons to skip a record: `[DANGER]` means the record documents a risk or side-effect to inspect via `get <id>`, "
+            "and `[UNAUDITED]` means the record awaits formal human audit, so verify its guidance with runtime tests rather than ignoring it."
         ),
         (
             f'- On a new machine or workspace, run `"{ "$" + cli_var }" discover --save` to store a read-only snapshot, '
