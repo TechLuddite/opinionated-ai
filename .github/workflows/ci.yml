@@ -6,8 +6,38 @@ on:
   pull_request:
 
 jobs:
-  verify:
+  python-tests:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check diff whitespace hygiene
+        run: |
+          git diff --check
+          git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+
+      - name: Run Python test suite
+        run: |
+          python3 --version
+          bash tests/run.sh
+
+  qt-tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        qt-version: ["6.9.*", "6.10.*", "6.11.*", "6.12.*"]
 
     steps:
       - name: Checkout repository
@@ -28,21 +58,13 @@ jobs:
             libfontconfig1 \
             libxcb-cursor0
 
-      - name: Install Qt 6.9
+      - name: Install Qt ${{ matrix.qt-version }}
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.9.3'
+          version: ${{ matrix.qt-version }}
           target: 'desktop'
           arch: 'linux_gcc_64'
           cache: true
-
-      - name: Check diff whitespace hygiene
-        run: |
-          git diff --check
-          git diff --check "$(git hash-object -t tree /dev/null)" HEAD
-
-      - name: Run Python test suite
-        run: bash tests/run.sh
 
       - name: Build and run Qt 6 offscreen tests
         run: (cd app && ./bin/test -V)

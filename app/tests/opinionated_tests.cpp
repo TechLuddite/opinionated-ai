@@ -7959,8 +7959,7 @@ private slots:
             const QString createdIdent = b.lastCreatedLocalDbIdentity();
             QVERIFY(!createdIdent.isEmpty());
 
-            // Replace loc with an unmigrated 10-column legacy DB (distinct inode) before retrying with createdIdent.
-            QVERIFY(QFile::remove(loc));
+            // Create swapTmp before removing loc so filesystems that immediately reuse unlinked inodes give it a distinct inode.
             const QString swapTmp = loc + ".swap";
             {
                 const QString cname = "seed_swap_r26_f119";
@@ -7981,8 +7980,14 @@ private slots:
                 }
                 QSqlDatabase::removeDatabase(cname);
             }
-            QVERIFY(QFile::rename(swapTmp, loc));
+            QCOMPARE(std::rename(QFile::encodeName(swapTmp).constData(), QFile::encodeName(loc).constData()), 0);
             QVERIFY(QFile::setPermissions(loc, QFile::ReadOwner | QFile::WriteOwner));
+            struct stat stSwapped {};
+            QCOMPARE(::stat(QFile::encodeName(loc).constData(), &stSwapped), 0);
+            const QString swappedIdent = QStringLiteral("%1:%2")
+                .arg(static_cast<quint64>(stSwapped.st_dev))
+                .arg(static_cast<quint64>(stSwapped.st_ino));
+            QVERIFY(swappedIdent != createdIdent);
 
             const QString retryId = b.saveLocalEntryForPack(
                 "p26r", up, loc, "first-f119", "device", "Title", "Sum", "Body", "tags",
@@ -11983,6 +11988,70 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void unicode14CeilingAndPreLowercaseUrlParity() {
+        IsolatedEnvGuard env(false);
+        const QString seedUp = env.path() + "/u14_url_seed.db";
+        createSyntheticUpstreamDb(seedUp, "pu14", "Pack U14 URL", "su14", "Sym U14");
+        const QString testUp = env.path() + "/u14_url_test.db";
+
+        const QStringList goodUrls = {
+            QStringLiteral("https://EXAMPLE.COM/docs"),
+            QString::fromUtf8("https://\xc9\xa4.example/docs"),
+            QString::fromUtf8("https://\xea\x9f\x93.example/docs"),
+            QStringLiteral("https://") + QString::fromUtf8("\xce\xb2").repeated(50) + QString::fromUtf8("a\xce\xa3\xce\xa3\xce\xa3/docs"),
+            QStringLiteral("https://") + QString::fromUtf8("\xce\xb2").repeated(50) + QString::fromUtf8("a\xce\xa3\xce\xa3\xce\xa3.example/docs"),
+        };
+        for (int i = 0; i < goodUrls.size(); ++i) {
+            QFile::remove(testUp);
+            QVERIFY(QFile::copy(seedUp, testUp));
+            const QString cname = QStringLiteral("u14_good_url_%1").arg(i);
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(testUp);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                q.prepare(QStringLiteral("UPDATE problem_sources SET url = ? WHERE problem_id = 1"));
+                q.addBindValue(goodUrls.at(i));
+                QVERIFY(q.exec());
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+            Backend b(env.path() + QStringLiteral("/u14_g_%1.db").arg(i), nullptr, false);
+            QVERIFY(b.addPack("pu14", "Pack U14 URL", "", testUp, env.path() + QStringLiteral("/u14_gl_%1/local.db").arg(i), "", "", ""));
+            QVERIFY2(b.upstreamHealthy(), qPrintable(goodUrls.at(i) + " -> " + b.lastError()));
+        }
+
+        const QStringList badUrls = {
+            QStringLiteral("https://xn--7xb.example/docs"),
+            QStringLiteral("https://XN--7XB.example/docs"),
+            QString::fromUtf8("https://\xea\x9f\x8b.example/docs"),
+            QString::fromUtf8("https://\xea\x9f\x92.example/docs"),
+            QString::fromUtf8("https://\xf0\xae\xaf\xb0.example/docs"),
+            QString::fromUtf8("https://\xe0\xa2\x8f.example/docs"),
+            QString::fromUtf8("https://\xf4\x80\x80\x80.example/docs"),
+            QString::fromUtf8("https://\xd7\x90\xf0\x91\x9c\x9e\xd7\x90.example/docs"),
+        };
+        for (int i = 0; i < badUrls.size(); ++i) {
+            QFile::remove(testUp);
+            QVERIFY(QFile::copy(seedUp, testUp));
+            const QString cname = QStringLiteral("u14_bad_url_%1").arg(i);
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(testUp);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                q.prepare(QStringLiteral("UPDATE problem_sources SET url = ? WHERE problem_id = 1"));
+                q.addBindValue(badUrls.at(i));
+                QVERIFY(q.exec());
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+            Backend b(env.path() + QStringLiteral("/u14_b_%1.db").arg(i), nullptr, false);
+            QVERIFY(b.addPack("pu14", "Pack U14 URL", "", testUp, env.path() + QStringLiteral("/u14_bl_%1/local.db").arg(i), "", "", ""));
+            QVERIFY2(!b.upstreamHealthy(), qPrintable(badUrls.at(i)));
+        }
     }
 };
 
