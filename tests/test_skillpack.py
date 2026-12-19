@@ -1759,10 +1759,20 @@ class SkillpackTests(unittest.TestCase):
             self.assertNotEqual(r_cross.returncode, 0)
             self.assertIn("already exists as override", r_cross.stderr)
 
-            # Override banner surfaces on get corpus: even when unrelated.
+            # Override banner surfaces once per multi-ID get call even when unrelated.
             get_c = run_cli(ENGINE, ["get", "corpus:corrected-without-note"], env=env)
             self.assertIn("ACTIVE LOCAL OVERRIDES", get_c.stdout)
             self.assertIn("local:no-system-pip", get_c.stdout)
+
+            get_multi = run_cli(
+                ENGINE,
+                ["get", "local:no-system-pip", "corpus:corrected-without-note", "corpus:zq99-competing"],
+                env=env,
+            )
+            self.assertEqual(get_multi.returncode, 0, get_multi.stderr)
+            self.assertEqual(get_multi.stdout.count("!! ACTIVE LOCAL OVERRIDES"), 1)
+            self.assertIn("corrected-without-note", get_multi.stdout)
+            self.assertIn("zq99-competing", get_multi.stdout)
 
             # --source local returns local env/device/logbook even when overrides matched banner.
             self.assertEqual(run_cli(ENGINE, [

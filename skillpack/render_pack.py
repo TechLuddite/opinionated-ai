@@ -129,7 +129,7 @@ def render_core_skill(pack):
         f"Before acting on a task or debugging a failure, run a two-stage `{cli_name}` lookup:",
         "",
         f'1. **Stage 1 (search):** Run the matching `{cli_name}` search or dispatch command below for the task\'s core domain, mechanics, controls, or failure modes.',
-        f'2. **Stage 2 (read in full):** After every `search`, run `"{ "$" + cli_var }" get <id>` on the top 2 to 4 relevant `[CORPUS]`/`[CORPUS~]` or `[SKILL]`/`[SKILL~]` section IDs (`~` marks a prefix match) before writing code, and use `"{ "$" + cli_var }" skill <name> <topic>` when browsing by topic. Do not treat one-line search titles as sufficient, and never truncate CLI output with `head`, `tail`, or slicing.',
+        f'2. **Stage 2 (read in full):** After every `search`, run `"{ "$" + cli_var }" get <id>` (or batch `"{ "$" + cli_var }" get <id1> <id2> ...`) on the top 2 to 4 relevant `[CORPUS]`/`[CORPUS~]` or `[SKILL]`/`[SKILL~]` section IDs (`~` marks a prefix match) before writing code, and use `"{ "$" + cli_var }" skill <name> <topic>` when browsing by topic. Do not treat one-line search titles as sufficient, and never truncate CLI output with `head`, `tail`, or slicing.',
         f'3. **Follow-up turns & failures:** On iteration, polish, or bug-fix turns, query `"{ "$" + cli_var }"` only for new mechanics, polish targets, or new failure symptoms not already read in this session, and run `"{ "$" + cli_var }" search "<symptom>" --source corpus` (followed by `get <id>`) whenever a test, render, or runtime check fails.',
         "",
         "| Task | Command |",
