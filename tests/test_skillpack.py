@@ -1128,7 +1128,15 @@ class SkillpackTests(unittest.TestCase):
             out = search("dogfighting", "shooter")
             self.assertIn("[SKILL~] skill:py-core/venv.md#dogfight-tuning", out)
             self.assertIn("[CORPUS~] corpus:shoot-loop-stall", out)
-            # Exact AND/OR hits across either source always beat prefix-only fallback under tight --limit.
+            # Exact AND hits across either source always beat OR-only and prefix-only hits under tight --limit.
+            out = search("shoot", "loop", "--limit", "1")
+            self.assertIn("[CORPUS] corpus:shoot-loop-stall", out)
+            self.assertNotIn("[SKILL", out)
+            # Exact OR/AND hits always print before prefix fallback rows ([SKILL~]/[CORPUS~]).
+            out = search("dogfighting", "shoot")
+            self.assertIn("[CORPUS] corpus:shoot-loop-stall", out)
+            self.assertIn("[SKILL~] skill:py-core/venv.md#dogfight-tuning", out)
+            self.assertLess(out.index("[CORPUS]"), out.index("[SKILL~]"))
             out = search("dogfighting", "shoot", "--limit", "1")
             self.assertIn("[CORPUS] corpus:shoot-loop-stall", out)
             self.assertNotIn("[SKILL~]", out)
@@ -15589,11 +15597,12 @@ class SkillpackTests(unittest.TestCase):
         self.assertIn("Stage 1 (search)", md)
         self.assertIn("Stage 2 (read in full)", md)
         self.assertIn('"$OP_PYTHON" get <id>', md)
+        self.assertIn("[CORPUS]`/`[CORPUS~]` or `[SKILL]`/`[SKILL~]", md)
         self.assertIn('"$OP_PYTHON" skill <name> <topic>', md)
         self.assertIn("never truncate CLI output with `head`, `tail`, or slicing", md)
         self.assertIn("iteration, polish, or bug-fix turns", md)
-        self.assertIn("`[DANGER]` means the record documents a risk or side-effect", md)
-        self.assertIn("`[UNAUDITED]` means the record awaits formal human audit", md)
+        self.assertIn("`DANGER` means the record documents a risk or side-effect", md)
+        self.assertIn("`UNAUDITED` means the record awaits formal human audit", md)
 
 
 if __name__ == "__main__":

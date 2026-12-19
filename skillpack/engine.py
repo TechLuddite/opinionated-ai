@@ -3344,27 +3344,37 @@ def cmd_search(args):
         skill_tag = "[SKILL~]" if used_prefix else "[SKILL] "
         print(f"{skill_tag} {_s1(r['section_id'])}  ({_s1(r['skill_name'])}/{_s1(r['filename'])}) {_s1(r['heading'])}")
 
-    skill_rows = []
-    skill_prefix = False
-    if want_skills and skill_limit > 0:
-        try:
-            skill_rows, skill_prefix = query_fts_ranked(
-                conn,
-                skill_sql,
-                tokens,
-                [],
-                skill_limit,
-                prefix_fallback=(not want_corpus),
-            )
-        except sqlite3.OperationalError as exc:
-            _die(f"invalid search query: {exc}")
+    def fetch_fts_expr(sql_template, fts_expr, extra_params, limit, seen):
+        if not fts_expr or limit <= 0:
+            return []
+        out = []
+        for r in conn.execute(sql_template, [fts_expr, *extra_params, limit + len(seen)]):
+            key = r[0]
+            if key not in seen:
+                seen.add(key)
+                out.append(r)
+                if len(out) >= limit:
+                    break
+        return out
 
-    # 4. Upstream troubleshooting corpus.
-    # Run exact AND/OR corpus matching before allowing prefix-only skill hits to consume --limit.
-    corpus_rows = []
-    corpus_prefix = False
-    corpus_where, corpus_params = [], []
-    if want_corpus:
+    skill_and, skill_or, skill_pfx = [], [], []
+    corpus_and, corpus_or, corpus_pfx = [], [], []
+    seen_skill, seen_corpus = set(), set()
+
+    if not want_corpus:
+        if want_skills and skill_limit > 0:
+            try:
+                rows, is_pfx = query_fts_ranked(
+                    conn, skill_sql, tokens, [], skill_limit, prefix_fallback=True
+                )
+            except sqlite3.OperationalError as exc:
+                _die(f"invalid search query: {exc}")
+            if is_pfx:
+                skill_pfx = rows
+            else:
+                skill_and = rows
+    elif not want_skills:
+        corpus_where, corpus_params = [], []
         if match:
             sql_head = corpus_fts_head
             order = "ORDER BY rank"
@@ -3384,51 +3394,75 @@ def cmd_search(args):
         if corpus_where:
             corpus_sql += (" AND " if match else " WHERE ") + " AND ".join(corpus_where)
         corpus_sql += f" {order} LIMIT ?"
-        exact_corpus_cap = max(0, remaining - (len(skill_rows) if not skill_prefix else 0))
-        if exact_corpus_cap > 0:
+        if remaining > 0:
             try:
                 if match:
-                    corpus_rows, corpus_prefix = query_fts_ranked(
-                        conn,
-                        corpus_sql,
-                        tokens,
-                        corpus_params,
-                        exact_corpus_cap,
-                        prefix_fallback=(not want_skills),
+                    rows, is_pfx = query_fts_ranked(
+                        conn, corpus_sql, tokens, corpus_params, remaining, prefix_fallback=True
                     )
+                    if is_pfx:
+                        corpus_pfx = rows
+                    else:
+                        corpus_and = rows
                 else:
-                    corpus_rows = conn.execute(corpus_sql, [*corpus_params, exact_corpus_cap]).fetchall()
+                    corpus_and = conn.execute(corpus_sql, [*corpus_params, remaining]).fetchall()
             except sqlite3.OperationalError as exc:
                 _die(f"invalid search query: {exc}")
+    else:
+        corpus_sql = corpus_fts_head + " ORDER BY rank LIMIT ?"
+        and_expr = fts_match_expr(tokens, "AND") if len(tokens) >= 2 else match
+        or_expr = fts_match_expr(tokens, "OR") if len(tokens) >= 2 else ""
+        try:
+            # Tier 1: strict AND (or single-token exact) across both skills and corpus.
+            if want_skills and skill_limit > 0:
+                skill_and = fetch_fts_expr(skill_sql, and_expr, [], skill_limit, seen_skill)
+            cap = max(0, remaining - len(skill_and))
+            if cap > 0:
+                corpus_and = fetch_fts_expr(corpus_sql, and_expr, [], cap, seen_corpus)
 
-    if want_skills and want_corpus and (remaining - len(skill_rows) - len(corpus_rows)) > 0:
-        free_slots = remaining - len(skill_rows) - len(corpus_rows)
-        if not skill_rows and skill_limit > 0 and free_slots > 0:
-            p_skill = fts_prefix_expr(tokens)
-            if p_skill:
-                try:
-                    skill_rows = conn.execute(skill_sql, [p_skill, min(skill_limit, free_slots)]).fetchall()
-                    skill_prefix = bool(skill_rows)
-                    free_slots -= len(skill_rows)
-                except sqlite3.OperationalError as exc:
-                    _die(f"invalid search query: {exc}")
-        if not corpus_rows and free_slots > 0 and match:
-            p_corpus = fts_prefix_expr(tokens)
-            if p_corpus:
-                try:
-                    corpus_rows = conn.execute(corpus_sql, [p_corpus, *corpus_params, free_slots]).fetchall()
-                    corpus_prefix = bool(corpus_rows)
-                except sqlite3.OperationalError as exc:
-                    _die(f"invalid search query: {exc}")
+            # Tier 2: OR top-up for multi-token queries after AND matches finish across both sources.
+            free = remaining - len(skill_and) - len(corpus_and)
+            if free > 0 and or_expr:
+                if want_skills:
+                    sk_cap = min(max(0, skill_limit - len(skill_and)), free)
+                    skill_or = fetch_fts_expr(skill_sql, or_expr, [], sk_cap, seen_skill)
+                    free -= len(skill_or)
+                if free > 0:
+                    corpus_or = fetch_fts_expr(corpus_sql, or_expr, [], free, seen_corpus)
+                    free -= len(corpus_or)
 
-    for r in skill_rows:
+            # Tier 3: prefix fallback only for sources with zero exact hits.
+            free = remaining - (len(skill_and) + len(skill_or) + len(corpus_and) + len(corpus_or))
+            if free > 0:
+                p_expr = fts_prefix_expr(tokens)
+                if p_expr:
+                    if want_skills and not (skill_and or skill_or) and skill_limit > 0:
+                        skill_pfx = fetch_fts_expr(skill_sql, p_expr, [], min(skill_limit, free), seen_skill)
+                        free -= len(skill_pfx)
+                    if free > 0 and not (corpus_and or corpus_or):
+                        corpus_pfx = fetch_fts_expr(corpus_sql, p_expr, [], free, seen_corpus)
+        except sqlite3.OperationalError as exc:
+            _die(f"invalid search query: {exc}")
+
+    # Emit exact AND -> exact OR -> prefix fallback so partial/prefix rows never push down exact hits.
+    for is_pfx, kind, row in [
+        *[(False, "skill", r) for r in skill_and],
+        *[(False, "corpus", r) for r in corpus_and],
+        *[(False, "skill", r) for r in skill_or],
+        *[(False, "corpus", r) for r in corpus_or],
+        *[(True, "skill", r) for r in skill_pfx],
+        *[(True, "corpus", r) for r in corpus_pfx],
+    ]:
         if printed >= args.limit:
             break
-        print_skill_row(r, skill_prefix)
+        if kind == "skill":
+            print_skill_row(row, is_pfx)
+        else:
+            print_corpus_row(row, is_pfx)
         printed += 1
 
     # --source skill with no skill hits: print corpus hits for the same query.
-    if source == "skill" and want_skills and not skill_rows and printed == 0:
+    if source == "skill" and want_skills and not (skill_and or skill_or or skill_pfx) and printed == 0:
         try:
             fb_rows, fb_prefix = query_fts_ranked(
                 conn, corpus_fts_head + " ORDER BY rank LIMIT ?", tokens, [], args.limit, prefix_fallback=True
@@ -3442,12 +3476,6 @@ def cmd_search(args):
                     break
                 print_corpus_row(r, fb_prefix)
                 printed += 1
-
-    for r in corpus_rows:
-        if printed >= args.limit:
-            break
-        print_corpus_row(r, corpus_prefix)
-        printed += 1
 
     # --source corpus with no hits: report how many skill sections the same query matches.
     skill_hint_shown = False
