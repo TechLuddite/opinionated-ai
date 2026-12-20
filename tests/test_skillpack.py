@@ -1774,6 +1774,20 @@ class SkillpackTests(unittest.TestCase):
             self.assertIn("corrected-without-note", get_multi.stdout)
             self.assertIn("zq99-competing", get_multi.stdout)
 
+            # context prints full active override bodies inline without requiring get local:*.
+            ctx_full = run_cli(ENGINE, ["context"], env=env)
+            self.assertEqual(ctx_full.returncode, 0, ctx_full.stderr)
+            self.assertIn("Prefer modern launcher for zq99body installs.", ctx_full.stdout)
+            self.assertIn("Use .venv always.", ctx_full.stdout)
+
+            # search --read N returns summary rows plus full record bodies in one call without duplicating override banners.
+            srch_read = run_cli(ENGINE, ["search", "pip", "--limit", "2", "--read", "2"], env=env)
+            self.assertEqual(srch_read.returncode, 0, srch_read.stderr)
+            self.assertIn("--- FULL RECORDS (top 2) ---", srch_read.stdout)
+            self.assertIn("id: corpus:", srch_read.stdout)
+            self.assertEqual(srch_read.stdout.count("!! ACTIVE LOCAL OVERRIDES"), 0)
+            self.assertNotEqual(run_cli(ENGINE, ["search", "pip", "--read", "-1"], env=env).returncode, 0)
+
             # --source local returns local env/device/logbook even when overrides matched banner.
             self.assertEqual(run_cli(ENGINE, [
                 "env", "set", "--id", "pip-env", "--title", "pip env note", "--body", "pip venv details",
@@ -15607,7 +15621,9 @@ class SkillpackTests(unittest.TestCase):
         md = render_pack.render_core_skill(pack)
         self.assertIn("Stage 1 (search)", md)
         self.assertIn("Stage 2 (read in full)", md)
+        self.assertIn("--read 3", md)
         self.assertIn('"$OP_PYTHON" get <id>', md)
+        self.assertIn("prints full active `[OVERRIDE]` bodies inline", md)
         self.assertIn("[CORPUS]`/`[CORPUS~]` or `[SKILL]`/`[SKILL~]", md)
         self.assertIn('"$OP_PYTHON" skill <name> <topic>', md)
         self.assertIn("never truncate CLI output with `head`, `tail`, or slicing", md)
