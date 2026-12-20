@@ -3233,6 +3233,9 @@ def print_override_banner(overrides, cli_name="opskill", stream=None):
 def cmd_search(args):
     if args.limit < 1:
         sys.exit("--limit must be >= 1")
+    read_count = getattr(args, "read", 0)
+    if read_count < 0:
+        sys.exit("--read must be >= 0")
     conn, has_local, meta = connect()
     cli = _cli_name(meta)
     query = " ".join(args.query).strip()
@@ -3246,6 +3249,7 @@ def cmd_search(args):
     printed = 0
     banner_overrides_shown = 0
     seen_local = set()
+    matched_items = []
 
     # 1. Surface active overrides as a notice outside the --limit budget unless --source override.
     if has_local and source != "override":
@@ -3305,6 +3309,7 @@ def cmd_search(args):
             raw_snip = r["summary"] or first_line(r["body"])
             if raw_snip:
                 print(f"         {_s1(raw_snip[:120])}")
+            matched_items.append(("local", r))
             printed += 1
 
     # 3. Upstream indexed skill sections.
@@ -3461,6 +3466,7 @@ def cmd_search(args):
             print_skill_row(row, is_pfx)
         else:
             print_corpus_row(row, is_pfx)
+        matched_items.append((kind, row))
         printed += 1
 
     # --source skill with no skill hits: print corpus hits for the same query.
@@ -3477,6 +3483,7 @@ def cmd_search(args):
                 if printed >= args.limit:
                     break
                 print_corpus_row(r, fb_prefix)
+                matched_items.append(("corpus", r))
                 printed += 1
 
     # --source corpus with no hits: report how many skill sections the same query matches.
@@ -3500,7 +3507,20 @@ def cmd_search(args):
     else:
         if printed == 0 and not skill_hint_shown:
             print("no matching upstream or local FTS results.")
-        print(f"\nNext: {cli} get <id> | {cli} skill <name> [topic] | {cli} asset --list")
+        if read_count > 0 and matched_items:
+            to_read = matched_items[:read_count]
+            print(f"\n--- FULL RECORDS (top {len(to_read)}) ---")
+            for r_idx, (r_kind, r_row) in enumerate(to_read):
+                if r_idx > 0:
+                    print()
+                if r_kind == "local":
+                    show_local_entry(r_row)
+                elif r_kind == "skill":
+                    _show_skill_section(r_row, meta)
+                else:
+                    show_problem(conn, r_row, meta, verbose=False, has_local=has_local)
+        if not (read_count > 0 and matched_items and len(matched_items) <= read_count):
+            print(f"\nNext: {cli} get <id> | {cli} skill <name> [topic] | {cli} asset --list")
 
 
 def _trim_audit_note(note, verbose):
@@ -3619,49 +3639,63 @@ def asset_hint_for_skill(skill_name, meta):
     return ""
 
 
+def _show_skill_section(row, meta):
+    print(f"id: {_s1(row['section_id'])}  ({_s1(row['skill_name'])}/{_s1(row['filename'])})\n")
+    print(_sanitize_terminal_text(row["body"]))
+    hint = asset_hint_for_skill(row["skill_name"], meta)
+    if hint:
+        print(_sanitize_terminal_text(hint))
+
+
 def cmd_get(args):
     conn, has_local, meta = connect()
     cli = _cli_name(meta)
-    if args.id.startswith("local:"):
-        lid = args.id[len("local:"):]
-        if not has_local:
-            _die(f"no local database found: cannot fetch {args.id}")
-        row = conn.execute("SELECT * FROM local.local_entries WHERE id = ?", (lid,)).fetchone()
-        if not row:
-            _die(f"no local entry: {lid}")
-        show_local_entry(row)
-        return
+    raw_ids = list(getattr(args, "ids", None) or [getattr(args, "id", "")])
+    banner_printed = False
 
-    raw_id = args.id.strip()
+    for idx, item in enumerate(raw_ids):
+        if idx > 0:
+            print()
+        if item.startswith("local:"):
+            lid = item[len("local:"):]
+            if not has_local:
+                _die(f"no local database found: cannot fetch {item}")
+            row = conn.execute("SELECT * FROM local.local_entries WHERE id = ?", (lid,)).fetchone()
+            if not row:
+                _die(f"no local entry: {lid}")
+            show_local_entry(row)
+            continue
 
-    if raw_id.startswith("skill:"):
-        row = conn.execute("SELECT * FROM skill_sections WHERE section_id = ?", (raw_id,)).fetchone()
-        if not row:
-            _die(f"no skill section: {raw_id}")
-        overrides = active_overrides(conn, has_local)
-        print_override_banner(overrides, cli_name=cli)
-        print(f"id: {_s1(row['section_id'])}  ({_s1(row['skill_name'])}/{_s1(row['filename'])})\n")
-        print(_sanitize_terminal_text(row["body"]))
-        hint = asset_hint_for_skill(row["skill_name"], meta)
-        if hint:
-            print(_sanitize_terminal_text(hint))
-        return
+        raw_id = item.strip()
 
-    slug = raw_id[len("corpus:"):] if raw_id.startswith("corpus:") else raw_id
-    if not raw_id.startswith("corpus:") and has_local:
-        lrow = conn.execute("SELECT * FROM local.local_entries WHERE id = ? AND active = 1", (slug,)).fetchone()
-        if lrow:
-            show_local_entry(lrow)
-            return
+        if raw_id.startswith("skill:"):
+            row = conn.execute("SELECT * FROM skill_sections WHERE section_id = ?", (raw_id,)).fetchone()
+            if not row:
+                _die(f"no skill section: {raw_id}")
+            if not banner_printed:
+                overrides = active_overrides(conn, has_local)
+                print_override_banner(overrides, cli_name=cli)
+                banner_printed = True
+            _show_skill_section(row, meta)
+            continue
 
-    prow = conn.execute("SELECT * FROM problems WHERE slug = ?", (slug,)).fetchone()
-    if prow:
-        overrides = active_overrides(conn, has_local)
-        print_override_banner(overrides, cli_name=cli)
-        show_problem(conn, prow, meta, verbose=args.verbose, has_local=has_local)
-        return
+        slug = raw_id[len("corpus:"):] if raw_id.startswith("corpus:") else raw_id
+        if not raw_id.startswith("corpus:") and has_local:
+            lrow = conn.execute("SELECT * FROM local.local_entries WHERE id = ? AND active = 1", (slug,)).fetchone()
+            if lrow:
+                show_local_entry(lrow)
+                continue
 
-    _die(f"not found: {raw_id}")
+        prow = conn.execute("SELECT * FROM problems WHERE slug = ?", (slug,)).fetchone()
+        if prow:
+            if not banner_printed:
+                overrides = active_overrides(conn, has_local)
+                print_override_banner(overrides, cli_name=cli)
+                banner_printed = True
+            show_problem(conn, prow, meta, verbose=args.verbose, has_local=has_local)
+            continue
+
+        _die(f"not found: {raw_id}")
 
 
 def _topic_display_name(fn):
@@ -9972,15 +10006,17 @@ def cmd_context(_args):
         )
         return
     overrides = conn.execute(
-        "SELECT id, title, supersedes, summary FROM local.local_entries WHERE kind = 'override' AND active = 1 ORDER BY id"
+        "SELECT id, title, supersedes, summary, body FROM local.local_entries WHERE kind = 'override' AND active = 1 ORDER BY id"
     ).fetchall()
     if overrides:
         print(f"\nACTIVE OVERRIDES ({len(overrides)}): supersede upstream guidance:")
         for r in overrides:
             sup = f" [overrides: {_s1(r['supersedes'])}]" if r["supersedes"] else ""
             print(f"  local:{_s1(r['id'])}  {_s1(r['title'])}{sup}")
-            if r["summary"]:
-                print(f"    {_s1(r['summary'][:140])}")
+            body_text = _sanitize_terminal_text(r["body"]) if r["body"] else (_s1(r["summary"]) if r["summary"] else "")
+            if body_text:
+                for line in body_text.splitlines():
+                    print(f"    {line}")
     else:
         print("Active overrides: none")
     facts = conn.execute(
@@ -10054,10 +10090,16 @@ def build_parser():
     p_search.add_argument("--category")
     p_search.add_argument("--tag", action="append", default=[])
     p_search.add_argument("--limit", type=int, default=6)
+    p_search.add_argument(
+        "--read",
+        type=int,
+        default=0,
+        help="Also print full text of the top N matched records in the same call.",
+    )
     p_search.set_defaults(func=cmd_search)
 
-    p_get = sub.add_parser("get", help="Fetch full text and provenance for one record id.")
-    p_get.add_argument("id")
+    p_get = sub.add_parser("get", help="Fetch full text and provenance for one or more record ids.")
+    p_get.add_argument("ids", nargs="+")
     p_get.add_argument("-v", "--verbose", action="store_true")
     p_get.set_defaults(func=cmd_get)
 
