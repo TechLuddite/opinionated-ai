@@ -196,8 +196,10 @@ public:
                                         bool includeOsStock = false, bool apply = false,
                                         bool allowScoutFindings = false, bool skipScout = false);
     Q_INVOKABLE void clearImportPreview();
-    Q_INVOKABLE void runPlanCleanup(const QString &packId = {}, bool includeOsStock = false);
-    Q_INVOKABLE void runApplyCleanup(const QString &packId = {}, bool includeOsStock = false);
+    Q_INVOKABLE void runPlanCleanup(const QString &packId = {}, bool includeOsStock = false,
+                                    const QString &mode = QStringLiteral("displace"));
+    Q_INVOKABLE void runApplyCleanup(const QString &packId = {}, bool includeOsStock = false,
+                                     const QString &mode = QStringLiteral("displace"));
     Q_INVOKABLE void runRestoreCleanup(const QString &manifestPath, bool force = false);
     Q_INVOKABLE void clearCleanupPlan();
     Q_INVOKABLE QString formatDisplayPath(const QString &path) const;

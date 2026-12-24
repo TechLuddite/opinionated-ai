@@ -52,6 +52,12 @@ ACTIVE_OBSERVED_TIERS = {TIER_USER, TIER_OS_STOCK, TIER_PLUGIN, TIER_VENDOR}
 NON_MUTABLE_TIERS = {TIER_VENDOR, TIER_PLUGIN, TIER_MANAGED}
 
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per markdown file
+MAX_STUB_MARKER_BYTES = 16384
+MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024
+MAX_AUX_MANIFEST_BYTES = 4 * 1024 * 1024
+STUB_MARKER_FILE = ".opinionated-stub.json"
+IMPORTED_SOURCES_FILE = "imported-sources.json"
+CLEANUP_MODES = ("displace", "stub")
 _DEFAULT_OS_STOCK_PREFIXES = ("/usr/share/omarchy",)
 _NON_SLUG_CHARS_RE = re.compile(r"[^a-z0-9-]+")
 _MULTI_DASH_RE = re.compile(r"-{2,}")
@@ -69,6 +75,9 @@ _TOOL_PREFIX_MAP = {
     "pi-agent": "pi",
     "opencode": "opencode",
     "hermes": "hermes",
+    "hermes-profile": "hermes-profile",
+    "grok-user": "grok",
+    "grok-bundled": "grok-bundled",
     "cursor": "cursor",
     "copilot": "copilot",
     "project-agents": "proj",
@@ -374,13 +383,30 @@ def _default_skill_roots(
         {"tool": "pi-agent", "tier_hint": TIER_USER, "path": home_dir / ".pi" / "agent" / "skills", "recursive": False, "skip": {".trash"}},
         {"tool": "opencode", "tier_hint": TIER_USER, "path": home_dir / ".config" / "opencode" / "skills", "recursive": False, "skip": {".trash"}},
         {"tool": "hermes", "tier_hint": TIER_USER, "path": home_dir / ".hermes" / "skills", "recursive": False, "skip": {".trash"}},
+        {"tool": "grok-user", "tier_hint": TIER_USER, "path": home_dir / ".grok" / "skills", "recursive": False, "skip": {".trash"}},
         {"tool": "cursor", "tier_hint": TIER_USER, "path": home_dir / ".cursor" / "skills", "recursive": False, "skip": {".trash"}},
         {"tool": "copilot", "tier_hint": TIER_USER, "path": home_dir / ".copilot" / "skills", "recursive": False, "skip": {".trash"}},
         {"tool": "claude-plugins-synced", "tier_hint": TIER_PLUGIN, "path": home_dir / ".claude" / "plugins" / "synced", "recursive": True, "skip": {".trash"}},
         {"tool": "claude-skills-synced", "tier_hint": TIER_PLUGIN, "path": home_dir / ".claude" / "skills" / "synced", "recursive": True, "skip": {".trash"}},
         {"tool": "codex-system", "tier_hint": TIER_VENDOR, "path": home_dir / ".codex" / "skills" / ".system", "recursive": True, "skip": {".trash"}},
         {"tool": "antigravity-builtin", "tier_hint": TIER_VENDOR, "path": home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", "recursive": True, "skip": {".trash"}},
+        {"tool": "grok-bundled", "tier_hint": TIER_VENDOR, "path": home_dir / ".grok" / "bundled" / "skills", "recursive": True, "skip": {".trash"}},
     ]
+    hermes_profiles = home_dir / ".hermes" / "profiles"
+    if hermes_profiles.is_dir() and not hermes_profiles.is_symlink():
+        try:
+            for prof in sorted(hermes_profiles.iterdir()):
+                if prof.name.startswith(".") or prof.is_symlink() or not prof.is_dir():
+                    continue
+                roots.append({
+                    "tool": f"hermes-profile-{_slug_part(prof.name)}",
+                    "tier_hint": TIER_USER,
+                    "path": prof / "skills",
+                    "recursive": False,
+                    "skip": {".trash"},
+                })
+        except OSError:
+            pass
     if project_dir is not None:
         proj = _abs_no_deref(project_dir)
         roots.append({"tool": "project-agents", "tier_hint": TIER_USER, "path": proj / ".agents" / "skills", "recursive": False, "skip": {".trash"}})
@@ -562,7 +588,10 @@ def _find_skill_dirs_under(
 
     for cur_root, dirs, files in os.walk(root_path, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
-        dirs[:] = sorted(d for d in dirs if d not in skip_names and d not in {".git", "__pycache__", ".trash"})
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith(".") and d not in skip_names and d not in {".git", "__pycache__", ".trash"}
+        )
         for d in list(dirs):
             cand = cur_path / d
             if cand.is_symlink():
@@ -588,6 +617,64 @@ def _count_excluded_cache_entries(home_dir: Path) -> int:
     if mkt_dir.is_dir() and not mkt_dir.is_symlink():
         count += sum(1 for _ in mkt_dir.rglob("SKILL.md"))
     return count
+
+
+def _read_stub_marker(skill_dir: Path) -> dict | None:
+    """Safely read .opinionated-stub.json from a non-symlink directory, or return None."""
+    marker = skill_dir / STUB_MARKER_FILE
+    try:
+        st = os.lstat(marker)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_STUB_MARKER_BYTES:
+        return None
+    try:
+        raw = marker.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != AUDIT_SCHEMA_VERSION:
+        return None
+    pid = str(data.get("pack_id") or "").strip()
+    slug = str(data.get("slug") or "").strip()
+    if not build_upstream.PACK_ID_RE.fullmatch(pid) or not build_upstream.SLUG_RE.fullmatch(slug):
+        return None
+    return data
+
+
+def _read_safe_json_file(path: Path, max_bytes: int = MAX_AUX_MANIFEST_BYTES) -> dict | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _render_thin_stub_md(name: str, slug: str, cli_name: str) -> bytes:
+    """Render a minimal 1:1 thin real-directory SKILL.md stub dispatching to <cli_name> skill <slug>."""
+    clean_slug = _slug_part(slug)
+    clean_cli = _slug_part(cli_name)
+    clean_name = re.sub(r"[\x00-\x1f\x7f\r\n]+", " ", str(name or clean_slug)).strip()
+    if not clean_name:
+        clean_name = clean_slug
+    fm_name = clean_slug if build_upstream.SLUG_RE.fullmatch(clean_name) else json.dumps(clean_name)
+    desc = f"Run `{clean_cli} skill {clean_slug}` for the indexed {clean_slug} workflow."
+    text = (
+        f"---\n"
+        f"name: {fm_name}\n"
+        f"description: {json.dumps(desc)}\n"
+        f"---\n\n"
+        f"Run `{clean_cli} skill {clean_slug}` before acting.\n"
+    )
+    return text.encode("utf-8")
 
 
 def _classify_entry(
@@ -617,6 +704,13 @@ def _classify_entry(
         return TIER_BROKEN, "", None, raw_target
 
     res_path = Path(resolved)
+    if not is_sym:
+        stub_meta = _read_stub_marker(res_path)
+        if stub_meta is not None:
+            stub_pid = str(stub_meta["pack_id"])
+            if any(pr.get("id") == stub_pid for pr in pack_roots):
+                return TIER_MANAGED, stub_pid, resolved, raw_target
+
     for pr in pack_roots:
         proot = pr["pack_root"]
         if proot:
@@ -706,6 +800,12 @@ def scan_installed_skills(
             tier, managed_pid, resolved_dir, link_target = _classify_entry(
                 abs_entry, is_sym, tier_hint, pack_roots, os_stock_prefixes, home_dir=home
             )
+            is_stub = (
+                tier == TIER_MANAGED
+                and not is_sym
+                and resolved_dir is not None
+                and _read_stub_marker(resolved_dir) is not None
+            )
             loc_record = {
                 "tool": tool,
                 "root": str(rpath),
@@ -714,6 +814,7 @@ def scan_installed_skills(
                 "is_symlink": is_sym,
                 "symlink_target": link_target,
                 "tier": tier,
+                "is_stub": is_stub,
             }
             if tier == TIER_BROKEN or resolved_dir is None:
                 broken_entries.append({
@@ -771,6 +872,7 @@ def scan_installed_skills(
                     "description": raw_desc,
                     "tier": tier,
                     "managed_pack_id": managed_pid,
+                    "is_stub": is_stub,
                     "primary_tool": tool,
                     "resolved_dir": str(resolved_dir),
                     "skill_md_sha256": md_sha,
@@ -789,6 +891,8 @@ def scan_installed_skills(
                 }
             else:
                 existing = by_canonical[canon_key]
+                if is_stub:
+                    existing["is_stub"] = True
                 existing["locations"].append(loc_record)
 
     skills_list = sorted(by_canonical.values(), key=lambda s: (s["tier"], s["primary_tool"], s["name"], s["resolved_dir"]))
@@ -1486,6 +1590,214 @@ def _unified_text_diff(old_txt: str, cur_txt: str, fromfile: str, tofile: str, c
     return "\n".join(out_lines)
 
 
+def _collect_source_drifts(
+    droot: Path,
+    reg: Path,
+    *,
+    context_lines: int = 3,
+    displaced_dirs: set[tuple[str, str, str]] | None = None,
+) -> list[dict]:
+    """Detect upstream edits or removals for skills recorded in <pack_dir>/imported-sources.json."""
+    packs_dir = droot / "packs"
+    if not packs_dir.is_dir():
+        return []
+    reg_by_id = {pr["id"]: pr for pr in _load_registry_pack_roots(reg) if pr.get("id")}
+    skip_displaced = displaced_dirs or set()
+    drifts: list[dict] = []
+    for pdir in sorted(packs_dir.iterdir()):
+        if pdir.name == OBSERVED_PACK_ID or _verified_user_pack_entry(pdir, reg_by_id) is None:
+            continue
+        src_manifest_path = pdir / IMPORTED_SOURCES_FILE
+        src_manifest = _read_safe_json_file(src_manifest_path, max_bytes=MAX_MANIFEST_JSON_BYTES)
+        if not src_manifest:
+            continue
+        skills_map = src_manifest.get("skills")
+        if not isinstance(skills_map, dict):
+            continue
+        for slug in sorted(skills_map.keys()):
+            rec = skills_map.get(slug)
+            if not isinstance(rec, dict):
+                continue
+            raw_res_dir = str(rec.get("resolved_dir") or "").strip()
+            source_path = str(rec.get("source_path") or raw_res_dir)
+            source_tier = str(rec.get("source_tier") or TIER_USER)
+            old_hashes = rec.get("file_hashes") if isinstance(rec.get("file_hashes"), dict) else {}
+            old_docs = rec.get("doc_map") if isinstance(rec.get("doc_map"), dict) else {}
+            if not raw_res_dir or not os.path.isabs(raw_res_dir):
+                continue
+            if (raw_res_dir, pdir.name, slug) in skip_displaced:
+                continue
+            res_dir = Path(raw_res_dir)
+            try:
+                if not res_dir.is_dir() or res_dir.is_symlink() or not (res_dir / "SKILL.md").is_file() or (res_dir / "SKILL.md").is_symlink():
+                    drifts.append({
+                        "pack_id": pdir.name,
+                        "slug": slug,
+                        "name": slug,
+                        "source_path": source_path,
+                        "resolved_dir": raw_res_dir,
+                        "source_tier": source_tier,
+                        "status": "removed",
+                        "byte_delta": -sum(len(str(v).encode("utf-8")) for v in old_docs.values()),
+                        "file_diffs": [],
+                    })
+                    continue
+                stub_meta = _read_stub_marker(res_dir)
+                if stub_meta is not None and stub_meta.get("pack_id") == pdir.name and stub_meta.get("slug") == slug:
+                    continue
+                cur_docs, cur_hashes, _, _ = _read_safe_md_tree(res_dir, root_boundary=res_dir)
+            except (OSError, ValueError):
+                drifts.append({
+                    "pack_id": pdir.name,
+                    "slug": slug,
+                    "name": slug,
+                    "source_path": source_path,
+                    "resolved_dir": raw_res_dir,
+                    "source_tier": source_tier,
+                    "status": "removed",
+                    "byte_delta": -sum(len(str(v).encode("utf-8")) for v in old_docs.values()),
+                    "file_diffs": [],
+                })
+                continue
+            if "SKILL.md" not in cur_docs:
+                drifts.append({
+                    "pack_id": pdir.name,
+                    "slug": slug,
+                    "name": slug,
+                    "source_path": source_path,
+                    "resolved_dir": raw_res_dir,
+                    "source_tier": source_tier,
+                    "status": "removed",
+                    "byte_delta": -sum(len(str(v).encode("utf-8")) for v in old_docs.values()),
+                    "file_diffs": [],
+                })
+                continue
+            if cur_hashes == old_hashes and set(cur_docs.keys()) == set(old_docs.keys()):
+                continue
+            file_diffs: list[dict] = []
+            for fn in sorted(set(old_docs) | set(cur_docs)):
+                in_old = fn in old_docs
+                in_cur = fn in cur_docs
+                old_txt = str(old_docs.get(fn, ""))
+                cur_txt = str(cur_docs.get(fn, ""))
+                if in_old == in_cur and old_txt == cur_txt:
+                    continue
+                fstatus = "modified" if (in_old and in_cur) else ("added" if in_cur else "removed")
+                udiff = _unified_text_diff(
+                    old_txt,
+                    cur_txt,
+                    f"imported/{pdir.name}/{slug}/{fn}" if in_old else "/dev/null",
+                    f"source/{pdir.name}/{slug}/{fn}" if in_cur else "/dev/null",
+                    context_lines,
+                )
+                file_diffs.append({
+                    "file": fn,
+                    "status": fstatus,
+                    "old_bytes": len(old_txt.encode("utf-8")),
+                    "new_bytes": len(cur_txt.encode("utf-8")),
+                    "unified_diff": udiff,
+                })
+            old_total = sum(len(str(v).encode("utf-8")) for v in old_docs.values())
+            cur_total = sum(len(str(v).encode("utf-8")) for v in cur_docs.values())
+            drifts.append({
+                "pack_id": pdir.name,
+                "slug": slug,
+                "name": slug,
+                "source_path": source_path,
+                "resolved_dir": raw_res_dir,
+                "source_tier": source_tier,
+                "status": "modified",
+                "byte_delta": cur_total - old_total,
+                "file_diffs": file_diffs,
+            })
+    return drifts
+
+
+def _collect_latest_displaced_records(droot: Path) -> dict[str, dict]:
+    displaced_root = droot / "displaced"
+    if not displaced_root.is_dir() or displaced_root.is_symlink():
+        return {}
+    latest_by_entry: dict[str, dict] = {}
+    batches = sorted(
+        (b for b in displaced_root.iterdir() if b.is_dir() and not b.is_symlink()),
+        key=lambda p: p.name,
+    )
+    for batch in batches:
+        mdata = _read_safe_json_file(batch / "manifest.json", max_bytes=MAX_AUX_MANIFEST_BYTES)
+        if not mdata or mdata.get("status") != "committed":
+            continue
+        if mdata.get("restored_at"):
+            continue
+        records = mdata.get("records")
+        if not isinstance(records, list):
+            continue
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            ep = str(rec.get("entry_path") or "").strip()
+            pid = str(rec.get("imported_pack_id") or "").strip()
+            slug = str(rec.get("imported_slug") or "").strip()
+            if not ep or not os.path.isabs(ep) or not pid or not slug:
+                continue
+            latest_by_entry[ep] = rec
+    return latest_by_entry
+
+
+def _collect_reappeared_slots(
+    droot: Path,
+    reg: Path,
+    *,
+    latest_by_entry: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Detect displaced or stubbed skill slots overwritten back by an external updater."""
+    if latest_by_entry is None:
+        latest_by_entry = _collect_latest_displaced_records(droot)
+    if not latest_by_entry:
+        return []
+    reg_by_id = {pr["id"]: pr for pr in _load_registry_pack_roots(reg) if pr.get("id")}
+
+    reappeared: list[dict] = []
+    for ep in sorted(latest_by_entry.keys()):
+        rec = latest_by_entry[ep]
+        pid = str(rec["imported_pack_id"])
+        slug = str(rec["imported_slug"])
+        pdir = droot / "packs" / pid
+        if _verified_user_pack_entry(pdir, reg_by_id) is None:
+            continue
+        if not (pdir / "source" / "skills" / slug / "SKILL.md").is_file():
+            continue
+        entry_p = Path(ep)
+        try:
+            st = os.lstat(entry_p)
+        except OSError:
+            continue
+        sym_target = ""
+        is_reappeared = False
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                sym_target = os.readlink(entry_p)
+            except OSError:
+                sym_target = ""
+            is_reappeared = True
+        elif stat.S_ISDIR(st.st_mode):
+            stub_meta = _read_stub_marker(entry_p)
+            skill_md = entry_p / "SKILL.md"
+            if stub_meta is None and skill_md.is_file() and not skill_md.is_symlink():
+                is_reappeared = True
+        if is_reappeared:
+            reappeared.append({
+                "entry_path": ep,
+                "tool": str(rec.get("tool") or ""),
+                "name": str(rec.get("name") or slug),
+                "tier": str(rec.get("tier") or TIER_USER),
+                "pack_id": pid,
+                "slug": slug,
+                "replacement_kind": str(rec.get("replacement_kind") or "displace"),
+                "symlink_target": sym_target,
+            })
+    return reappeared
+
+
 def diff_observed_pack(
     *,
     home_dir: Path | None = None,
@@ -1611,6 +1923,17 @@ def diff_observed_pack(
     override_review_needed_count = sum(1 for m in modified if m["override_review_needed"]) + sum(
         1 for r in removed if r["override_review_needed"]
     )
+    latest_displaced = _collect_latest_displaced_records(droot)
+    displaced_dirs = {
+        (ep, str(rec.get("imported_pack_id") or ""), str(rec.get("imported_slug") or ""))
+        for ep, rec in latest_displaced.items()
+        if rec.get("kind") == "directory"
+    }
+    source_drifts = _collect_source_drifts(droot, reg, context_lines=context_lines, displaced_dirs=displaced_dirs)
+    reappeared_slots = _collect_reappeared_slots(droot, reg, latest_by_entry=latest_displaced)
+    total_drift_count = (
+        len(added) + len(removed) + len(modified) + len(source_drifts) + len(reappeared_slots)
+    )
 
     return {
         "pack_id": OBSERVED_PACK_ID,
@@ -1620,8 +1943,42 @@ def diff_observed_pack(
         "added": added,
         "removed": removed,
         "modified": modified,
+        "source_drifts": source_drifts,
+        "reappeared_slots": reappeared_slots,
         "unchanged_count": unchanged_count,
         "override_review_needed_count": override_review_needed_count,
+        "total_drift_count": total_drift_count,
+    }
+
+
+def drift_summary(
+    *,
+    home_dir: Path | None = None,
+    data_root: Path | None = None,
+    registry_path: Path | None = None,
+    extra_roots: tuple[Path, ...] | list[Path] = (),
+    project_dir: Path | None = None,
+    os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
+) -> dict:
+    """Return compact skill drift counts across observed mirror, imported sources, and displaced slots."""
+    diff = diff_observed_pack(
+        home_dir=home_dir,
+        data_root=data_root,
+        registry_path=registry_path,
+        extra_roots=extra_roots,
+        project_dir=project_dir,
+        os_stock_prefixes=os_stock_prefixes,
+    )
+    return {
+        "has_snapshot": diff["has_snapshot"],
+        "added_count": len(diff["added"]),
+        "removed_count": len(diff["removed"]),
+        "modified_count": len(diff["modified"]),
+        "source_drift_count": len(diff["source_drifts"]),
+        "reappeared_count": len(diff["reappeared_slots"]),
+        "override_review_needed_count": diff["override_review_needed_count"],
+        "total_drift_count": diff["total_drift_count"],
+        "checked_at": diff["checked_at"],
     }
 
 
@@ -2160,6 +2517,34 @@ def import_skill_to_pack(
 
     shutil.rmtree(work_dir, ignore_errors=True)
 
+    # Record imported source metadata so external updates to displaced OS stock / user sources stay visible.
+    src_manifest_path = pack_dir / IMPORTED_SOURCES_FILE
+    existing_src = _read_safe_json_file(src_manifest_path, max_bytes=MAX_MANIFEST_JSON_BYTES) or {}
+    existing_skills = existing_src.get("skills") if isinstance(existing_src.get("skills"), dict) else {}
+    existing_skills[target_slug] = {
+        "slug": target_slug,
+        "source_path": str(cand),
+        "resolved_dir": str(resolved),
+        "source_tier": tier,
+        "imported_at": _now_utc_iso(),
+        "skill_md_sha256": file_hashes["SKILL.md"],
+        "file_hashes": dict(file_hashes),
+        "doc_map": dict(docs),
+    }
+    _atomic_write_text(
+        src_manifest_path,
+        json.dumps(
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "pack_id": pack_id,
+                "updated_at": _now_utc_iso(),
+                "skills": existing_skills,
+            },
+            indent=2,
+        ) + "\n",
+        mode=0o600,
+    )
+
     res_payload.update(built)
     res_payload["meta_name"] = meta.get("name", target_slug)
     return res_payload
@@ -2297,6 +2682,7 @@ def plan_cleanup(
     *,
     pack_id: str | None = None,
     include_os_stock: bool = False,
+    mode: str = "displace",
     home_dir: Path | None = None,
     data_root: Path | None = None,
     registry_path: Path | None = None,
@@ -2304,7 +2690,9 @@ def plan_cleanup(
     project_dir: Path | None = None,
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
-    """Plan reversible displacement of standalone installed skills strictly matching an imported pack tree."""
+    """Plan reversible displacement or 1:1 thin stub replacement of standalone installed skills."""
+    if mode not in CLEANUP_MODES:
+        raise ValueError(f"unsupported cleanup mode {mode!r}; expected one of {CLEANUP_MODES}")
     home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
     if pack_id == OBSERVED_PACK_ID:
@@ -2319,6 +2707,14 @@ def plan_cleanup(
         os_stock_prefixes=os_stock_prefixes,
     )
     imported_trees = _find_imported_skill_trees(droot, pack_id, registry_path=reg)
+    cli_name_by_pack: dict[str, str] = {}
+    for tree in imported_trees:
+        tpid = tree["pack_id"]
+        if tpid in cli_name_by_pack:
+            continue
+        pcfg = _read_safe_json_file(droot / "packs" / tpid / "source" / "pack.json")
+        raw_cli = str((pcfg or {}).get("cli_name") or "").strip()
+        cli_name_by_pack[tpid] = raw_cli if build_upstream.SLUG_RE.fullmatch(raw_cli) else tpid
 
     eligible_tiers = {TIER_USER}
     if include_os_stock:
@@ -2360,6 +2756,11 @@ def plan_cleanup(
             })
             continue
 
+        stub_cli = cli_name_by_pack.get(tree_match["pack_id"], tree_match["pack_id"])
+        stub_md_bytes = _render_thin_stub_md(item["name"], tree_match["slug"], stub_cli) if mode == "stub" else b""
+        stub_fm_bytes = _parse_skill_meta(stub_md_bytes)[1] if mode == "stub" else 0
+        stub_total_bytes = len(stub_md_bytes) if mode == "stub" else 0
+
         for loc in item["locations"]:
             if loc["tier"] not in eligible_tiers:
                 continue
@@ -2383,7 +2784,7 @@ def plan_cleanup(
                 })
                 continue
             planned_specs.append(entry_spec)
-            displaceable.append({
+            entry_payload = {
                 "name": item["name"],
                 "tier": loc["tier"],
                 "tool": loc["tool"],
@@ -2396,26 +2797,36 @@ def plan_cleanup(
                 "flat_file_hashes": item.get("flat_file_hashes", {}),
                 "frontmatter_bytes": item["frontmatter_bytes"],
                 "total_bytes": item["total_bytes"],
-            })
-            saved_fm_bytes += item["frontmatter_bytes"]
-            saved_total_bytes += item["total_bytes"]
+                "source_resolved_dir": item["resolved_dir"],
+            }
+            if mode == "stub":
+                entry_payload["stub_cli_name"] = stub_cli
+                entry_payload["stub_frontmatter_bytes"] = stub_fm_bytes
+                entry_payload["stub_total_bytes"] = stub_total_bytes
+            displaceable.append(entry_payload)
+            saved_fm_bytes += max(0, item["frontmatter_bytes"] - stub_fm_bytes)
+            saved_total_bytes += max(0, item["total_bytes"] - stub_total_bytes)
 
     plan_canonical = json.dumps(
-        [
-            {
-                "entry_path": d["entry_path"],
-                "tier": d["tier"],
-                "is_symlink": bool(d["is_symlink"]),
-                "symlink_target": d["symlink_target"],
-                "imported_pack_id": d["imported_pack_id"],
-                "imported_slug": d["imported_slug"],
-                "skill_md_sha256": d["skill_md_sha256"],
-                "flat_file_hashes": d["flat_file_hashes"],
-                "frontmatter_bytes": d["frontmatter_bytes"],
-                "total_bytes": d["total_bytes"],
-            }
-            for d in displaceable
-        ],
+        {
+            "mode": mode,
+            "entries": [
+                {
+                    "entry_path": d["entry_path"],
+                    "tier": d["tier"],
+                    "is_symlink": bool(d["is_symlink"]),
+                    "symlink_target": d["symlink_target"],
+                    "imported_pack_id": d["imported_pack_id"],
+                    "imported_slug": d["imported_slug"],
+                    "skill_md_sha256": d["skill_md_sha256"],
+                    "flat_file_hashes": d["flat_file_hashes"],
+                    "frontmatter_bytes": d["frontmatter_bytes"],
+                    "total_bytes": d["total_bytes"],
+                    "stub_cli_name": d.get("stub_cli_name", ""),
+                }
+                for d in displaceable
+            ],
+        },
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -2424,6 +2835,7 @@ def plan_cleanup(
     return {
         "pack_id": pack_id or "*",
         "include_os_stock": bool(include_os_stock),
+        "mode": mode,
         "displaceable": displaceable,
         "skipped": skipped,
         "saved_frontmatter_bytes": saved_fm_bytes,
@@ -2439,6 +2851,9 @@ def _rollback_displaced_records(records: list[dict], batch_dir: Path) -> bool:
     for rec in reversed(records):
         dest = Path(rec["entry_path"])
         try:
+            if rec.get("replacement_kind") == "stub" and dest.is_dir() and not dest.is_symlink():
+                if (dest / STUB_MARKER_FILE).is_file() and not (dest / STUB_MARKER_FILE).is_symlink():
+                    shutil.rmtree(dest)
             if rec.get("kind") == "symlink":
                 starget = rec.get("symlink_target") or ""
                 if dest.is_symlink():
@@ -2468,6 +2883,7 @@ def apply_cleanup(
     *,
     pack_id: str | None = None,
     include_os_stock: bool = False,
+    mode: str = "displace",
     apply: bool = False,
     expected_plan_sha256: str | None = None,
     home_dir: Path | None = None,
@@ -2477,12 +2893,13 @@ def apply_cleanup(
     project_dir: Path | None = None,
     os_stock_prefixes: tuple[str, ...] = _DEFAULT_OS_STOCK_PREFIXES,
 ) -> dict:
-    """Reversibly displace imported skills to <data_root>/displaced/<stamp>/ with atomic recovery manifest."""
+    """Reversibly displace or replace imported skills with thin stubs using an atomic recovery manifest."""
     home, droot, reg = _resolve_env_paths(home_dir=home_dir, data_root=data_root, registry_path=registry_path)
 
     plan = plan_cleanup(
         pack_id=pack_id,
         include_os_stock=include_os_stock,
+        mode=mode,
         home_dir=home,
         data_root=droot,
         registry_path=reg,
@@ -2517,6 +2934,7 @@ def apply_cleanup(
                 **item,
                 "entry_path": str(src),
                 "kind": "symlink",
+                "replacement_kind": mode,
                 "symlink_target": starget,
                 "backup_rel": "",
             })
@@ -2526,6 +2944,7 @@ def apply_cleanup(
                 **item,
                 "entry_path": str(src),
                 "kind": "directory",
+                "replacement_kind": mode,
                 "backup_rel": bname,
             })
 
@@ -2552,6 +2971,7 @@ def apply_cleanup(
                 "schema_version": AUDIT_SCHEMA_VERSION,
                 "created_at": _now_utc_iso(),
                 "status": "in-progress",
+                "mode": mode,
                 "pack_id": pack_id or "*",
                 "records": planned_records,
             },
@@ -2568,11 +2988,30 @@ def apply_cleanup(
                 continue
             if rec["kind"] == "symlink":
                 src.unlink()
-                completed.append(rec)
             else:
                 backup_path = batch_dir / rec["backup_rel"]
                 shutil.move(str(src), str(backup_path))
-                completed.append(rec)
+            if mode == "stub":
+                stub_cli = str(rec.get("stub_cli_name") or rec["imported_pack_id"])
+                stub_md = _render_thin_stub_md(rec["name"], rec["imported_slug"], stub_cli)
+                src.mkdir(mode=0o755)
+                os.chmod(src, 0o755)
+                (src / "SKILL.md").write_bytes(stub_md)
+                os.chmod(src / "SKILL.md", 0o644)
+                marker_payload = {
+                    "schema_version": AUDIT_SCHEMA_VERSION,
+                    "pack_id": rec["imported_pack_id"],
+                    "slug": rec["imported_slug"],
+                    "cli_name": stub_cli,
+                    "source_resolved_dir": str(rec.get("source_resolved_dir") or ""),
+                    "created_at": _now_utc_iso(),
+                }
+                (src / STUB_MARKER_FILE).write_text(
+                    json.dumps(marker_payload, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(src / STUB_MARKER_FILE, 0o644)
+            completed.append(rec)
 
         _atomic_write_text(
             manifest_path,
@@ -2581,6 +3020,7 @@ def apply_cleanup(
                     "schema_version": AUDIT_SCHEMA_VERSION,
                     "created_at": _now_utc_iso(),
                     "status": "committed",
+                    "mode": mode,
                     "pack_id": pack_id or "*",
                     "records": completed,
                 },
@@ -2663,6 +3103,15 @@ def restore_cleanup(
         seen_specs.append(dest_spec)
 
         kind = rec.get("kind")
+        is_matching_stub = False
+        if rec.get("replacement_kind") == "stub" and dest.is_dir() and not dest.is_symlink():
+            stub_meta = _read_stub_marker(dest)
+            if (
+                stub_meta is not None
+                and stub_meta.get("pack_id") == rec.get("imported_pack_id")
+                and stub_meta.get("slug") == rec.get("imported_slug")
+            ):
+                is_matching_stub = True
         if kind == "symlink":
             starget = rec.get("symlink_target")
             if not isinstance(starget, str) or not starget:
@@ -2680,30 +3129,30 @@ def restore_cleanup(
             bpath = batch_dir / rel
             if bpath.is_symlink():
                 raise ValueError(f"refusing symlinked backup directory in manifest: {bpath}")
-            if mstatus == "in-progress" and not bpath.exists() and dest.exists() and not dest.is_symlink():
+            if mstatus == "in-progress" and not bpath.exists() and dest.exists() and not dest.is_symlink() and not is_matching_stub:
                 continue
-            if (dest.exists() or dest.is_symlink()) and not force:
+            if (dest.exists() or dest.is_symlink()) and not (force or is_matching_stub):
                 raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
             if not bpath.is_dir():
                 raise FileNotFoundError(f"backup directory missing: {bpath}")
-            validated_entries.append((rec, dest))
+            validated_entries.append((rec, dest, is_matching_stub))
             continue
         else:
             raise ValueError(f"invalid cleanup record kind: {kind!r}")
 
-        if (dest.exists() or dest.is_symlink()) and not force:
+        if (dest.exists() or dest.is_symlink()) and not (force or is_matching_stub):
             raise FileExistsError(f"destination already exists (pass force=True to overwrite): {dest}")
-        validated_entries.append((rec, dest))
+        validated_entries.append((rec, dest, is_matching_stub))
 
     restored: list[str] = []
     undo_ops: list[tuple[dict, Path, dict]] = []
     force_stage: Path | None = None
     try:
-        for idx, (rec, dest) in enumerate(validated_entries):
+        for idx, (rec, dest, is_matching_stub) in enumerate(validated_entries):
             dest.parent.mkdir(parents=True, exist_ok=True)
             st_op: dict = {"prev_backup": None, "prev_kind": "", "restoring_started": False}
             undo_ops.append((rec, dest, st_op))
-            if (dest.exists() or dest.is_symlink()) and force:
+            if (dest.exists() or dest.is_symlink()) and (force or is_matching_stub):
                 if force_stage is None:
                     force_stage = Path(tempfile.mkdtemp(dir=batch_dir, prefix=".restore-stage-"))
                 prev_backup = force_stage / f"prev-{idx:03d}"
@@ -2757,6 +3206,9 @@ def restore_cleanup(
 
     if force_stage is not None:
         shutil.rmtree(force_stage, ignore_errors=True)
+
+    manifest["restored_at"] = _now_utc_iso()
+    _atomic_write_text(mpath, json.dumps(manifest, indent=2) + "\n", mode=0o600)
 
     return {
         "manifest_path": str(mpath),
@@ -2814,6 +3266,9 @@ def main(argv: list[str] | None = None) -> int:
     _add_env_flags(p_diff)
     p_diff.add_argument("--context", type=int, default=3, help="Unified diff context lines.")
 
+    p_dsum = sub.add_parser("drift-summary", help="Print compact skill drift counts across mirror, sources, and displaced slots.")
+    _add_env_flags(p_dsum)
+
     p_init = sub.add_parser("pack-init", help="Create a new user-owned custom pack.")
     p_init.add_argument("pack_id", help="Lowercase pack slug ID.")
     p_init.add_argument("--name", default=None, help="Human display name.")
@@ -2838,10 +3293,11 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--registry", type=Path, default=None)
     p_imp.add_argument("--json", action="store_true")
 
-    p_clean = sub.add_parser("cleanup", help="Reversibly displace imported standalone skills.")
+    p_clean = sub.add_parser("cleanup", help="Reversibly displace or stub imported standalone skills.")
     _add_env_flags(p_clean)
     p_clean.add_argument("--pack", default=None, help="Restrict cleanup to skills matching this pack.")
     p_clean.add_argument("--include-os-stock", action="store_true", help="Allow displacing OS stock symlinks.")
+    p_clean.add_argument("--mode", choices=CLEANUP_MODES, default="displace", help="Replace action: displace or stub.")
     p_clean.add_argument("--apply", action="store_true", help="Perform displacement (dry-run by default).")
     p_clean.add_argument("--expected-plan-sha256", default=None, help="Expected preview plan SHA-256 digest before applying.")
 
@@ -2901,7 +3357,27 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     f"Observed diff: added={len(out['added'])} removed={len(out['removed'])} "
-                    f"modified={len(out['modified'])} unchanged={out['unchanged_count']} "
+                    f"modified={len(out['modified'])} source_drifts={len(out['source_drifts'])} "
+                    f"reappeared={len(out['reappeared_slots'])} unchanged={out['unchanged_count']} "
+                    f"override_reviews={out['override_review_needed_count']}"
+                )
+            return 0
+
+        if args.cmd == "drift-summary":
+            out = drift_summary(
+                home_dir=args.home,
+                data_root=args.data_root,
+                registry_path=args.registry,
+                extra_roots=args.extra_root,
+                project_dir=args.project,
+            )
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                print(
+                    f"Skill drift: total={out['total_drift_count']} added={out['added_count']} "
+                    f"modified={out['modified_count']} removed={out['removed_count']} "
+                    f"source_drifts={out['source_drift_count']} reappeared={out['reappeared_count']} "
                     f"override_reviews={out['override_review_needed_count']}"
                 )
             return 0
@@ -2940,6 +3416,7 @@ def main(argv: list[str] | None = None) -> int:
             out = apply_cleanup(
                 pack_id=args.pack,
                 include_os_stock=args.include_os_stock,
+                mode=args.mode,
                 apply=args.apply,
                 expected_plan_sha256=args.expected_plan_sha256,
                 home_dir=args.home,
@@ -2948,7 +3425,8 @@ def main(argv: list[str] | None = None) -> int:
                 extra_roots=args.extra_root,
                 project_dir=args.project,
             )
-            print(json.dumps(out, indent=2) if args.json else f"{'Displaced' if args.apply else 'Dry-run cleanup'} {len(out['displaceable'])} entries (~{out['saved_frontmatter_tokens']} fm tokens saved)")
+            verb = "Stubbed" if args.mode == "stub" else "Displaced"
+            print(json.dumps(out, indent=2) if args.json else f"{verb if args.apply else 'Dry-run cleanup'} {len(out['displaceable'])} entries (~{out['saved_frontmatter_tokens']} fm tokens saved)")
             return 0
 
         if args.cmd == "restore":

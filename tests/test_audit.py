@@ -2191,6 +2191,271 @@ class AuditWorkflowTests(unittest.TestCase):
             self.assertEqual(os.readlink(dest_sym), str(sym_target))
             self.assertFalse(list(batch_dir.glob(".restore-stage-*")))
 
+    def test_root_filters_source_drift_thin_stubs_and_reappeared_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            droot = root / "data"
+            reg = droot / "registry.db"
+            stock_root = root / "stock"
+            stock_prefixes = (str(stock_root),)
+
+            # Dot-prefixed directory inside recursive synced root must be skipped.
+            _write_skill(home / ".claude" / "skills" / "synced" / "sess-a", "valid-synced", desc="Valid synced.")
+            _write_skill(home / ".claude" / "skills" / "synced" / ".replaced-1234", "stale-replaced", desc="Stale.")
+            # Missing roots: grok-user, grok-bundled, hermes-profile-*.
+            _write_skill(home / ".grok" / "skills", "grok-local", desc="Grok user skill.")
+            _write_skill(home / ".grok" / "bundled" / "skills", "grok-shipped", desc="Grok bundled skill.")
+            _write_skill(home / ".hermes" / "profiles" / "alt-one" / "skills", "hermes-prof-skill", desc="Hermes profile.")
+            # OS stock symlink target + symlink slot.
+            stock_skill = _write_skill(stock_root, "stock-helper", desc="OS stock helper with long frontmatter description for stub savings.")
+            stock_link = home / ".agents" / "skills" / "stock-helper"
+            stock_link.parent.mkdir(parents=True, exist_ok=True)
+            stock_link.symlink_to(stock_skill)
+            # Standalone user skill.
+            user_skill = _write_skill(home / ".agents" / "skills", "user-helper", desc="Standalone user helper with verbose frontmatter text.")
+
+            rep = audit.scan_installed_skills(
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            names = {s["name"] for s in rep["skills"]}
+            self.assertIn("valid-synced", names)
+            self.assertNotIn("stale-replaced", names)
+            self.assertIn("grok-local", names)
+            self.assertIn("grok-shipped", names)
+            self.assertIn("hermes-prof-skill", names)
+            by_name = {s["name"]: s for s in rep["skills"]}
+            self.assertEqual(by_name["grok-local"]["tier"], audit.TIER_USER)
+            self.assertEqual(by_name["grok-shipped"]["tier"], audit.TIER_VENDOR)
+            self.assertEqual(by_name["hermes-prof-skill"]["tier"], audit.TIER_USER)
+            self.assertTrue(by_name["hermes-prof-skill"]["primary_tool"].startswith("hermes-profile-"))
+
+            # Initialize pack and import both skills (writes imported-sources.json).
+            audit.init_user_pack("stub-pack", name="Stub Pack", home_dir=home, data_root=droot, registry_path=reg)
+            imp_stock = audit.import_skill_to_pack(
+                stock_link,
+                "stub-pack",
+                include_os_stock=True,
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            imp_user = audit.import_skill_to_pack(
+                user_skill,
+                "stub-pack",
+                skip_scout=True,
+                apply=True,
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertTrue(imp_stock["apply"] and imp_user["apply"])
+            src_mf = droot / "packs" / "stub-pack" / audit.IMPORTED_SOURCES_FILE
+            self.assertTrue(src_mf.is_file())
+
+            # Preview digest binds to cleanup mode.
+            disp_plan = audit.plan_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=True,
+                mode="displace",
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            stub_plan = audit.plan_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=True,
+                mode="stub",
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertEqual(disp_plan["mode"], "displace")
+            self.assertEqual(stub_plan["mode"], "stub")
+            self.assertNotEqual(disp_plan["plan_sha256"], stub_plan["plan_sha256"])
+            self.assertEqual(len(stub_plan["displaceable"]), 2)
+            with self.assertRaises(ValueError):
+                audit.apply_cleanup(
+                    pack_id="stub-pack",
+                    include_os_stock=True,
+                    mode="stub",
+                    apply=True,
+                    expected_plan_sha256=disp_plan["plan_sha256"],
+                    home_dir=home,
+                    data_root=droot,
+                    registry_path=reg,
+                    os_stock_prefixes=stock_prefixes,
+                )
+
+            # Apply stub replacement -> real directories with SKILL.md and .opinionated-stub.json.
+            stub_applied = audit.apply_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=True,
+                mode="stub",
+                apply=True,
+                expected_plan_sha256=stub_plan["plan_sha256"],
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertEqual(stub_applied["displaced_count"], 2)
+            for p in (stock_link, user_skill):
+                self.assertTrue(p.is_dir())
+                self.assertFalse(p.is_symlink())
+                self.assertTrue((p / "SKILL.md").is_file())
+                self.assertTrue((p / audit.STUB_MARKER_FILE).is_file())
+
+            # Rescan classifies stubs as managed-opinionated with is_stub=True.
+            rep_after = audit.scan_installed_skills(
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            after_by_name = {s["name"]: s for s in rep_after["skills"]}
+            self.assertEqual(after_by_name["stock-helper"]["tier"], audit.TIER_MANAGED)
+            self.assertTrue(after_by_name["stock-helper"]["is_stub"])
+            self.assertEqual(after_by_name["user-helper"]["tier"], audit.TIER_MANAGED)
+            self.assertTrue(after_by_name["user-helper"]["is_stub"])
+
+            # Mutating upstream OS stock source triggers source_drifts even though symlink was replaced with a stub.
+            (stock_skill / "SKILL.md").write_text(
+                "---\nname: stock-helper\ndescription: Updated upstream stock helper.\n---\n\n# Updated\n",
+                encoding="utf-8",
+            )
+            diff_src = audit.diff_observed_pack(
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertEqual(len(diff_src["source_drifts"]), 1)
+            self.assertEqual(diff_src["source_drifts"][0]["slug"], "stock-helper")
+            self.assertEqual(diff_src["source_drifts"][0]["status"], "modified")
+            self.assertTrue(diff_src["source_drifts"][0]["file_diffs"][0]["unified_diff"])
+
+            # Restore removes matching stubs without force=True and stamps restored_at.
+            res = audit.restore_cleanup(stub_applied["manifest_path"])
+            self.assertEqual(res["restored_count"], 2)
+            self.assertTrue(stock_link.is_symlink())
+            self.assertEqual(os.readlink(stock_link), str(stock_skill))
+            self.assertTrue((user_skill / "SKILL.md").is_file())
+            self.assertFalse((user_skill / audit.STUB_MARKER_FILE).exists())
+            mf_after = json.loads(Path(stub_applied["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(mf_after.get("restored_at"))
+
+            # Re-applied displacement + externally recreated symlink triggers reappeared_slots.
+            disp_plan2 = audit.plan_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=False,
+                mode="displace",
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            disp_applied = audit.apply_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=False,
+                mode="displace",
+                apply=True,
+                expected_plan_sha256=disp_plan2["plan_sha256"],
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertEqual(disp_applied["displaced_count"], 1)
+            # Recreate slot externally via symlink.
+            recreated_target = _write_skill(root, "recreated-user-helper", desc="Recreated.")
+            user_skill.symlink_to(recreated_target)
+
+            # CLI drift-summary --json reports both source_drift and reappeared slot.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "skillpack.audit",
+                    "drift-summary",
+                    "--home",
+                    str(home),
+                    "--data-root",
+                    str(droot),
+                    "--registry",
+                    str(reg),
+                    "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            dsum = json.loads(proc.stdout)
+            self.assertEqual(dsum["source_drift_count"], 1)
+            self.assertEqual(dsum["reappeared_count"], 1)
+            self.assertEqual(
+                dsum["total_drift_count"],
+                dsum["added_count"]
+                + dsum["modified_count"]
+                + dsum["removed_count"]
+                + dsum["source_drift_count"]
+                + dsum["reappeared_count"],
+            )
+
+            # Restoring the recreated slot (after removing symlink) marks restored_at and clears reappeared_slots.
+            user_skill.unlink()
+            audit.restore_cleanup(disp_applied["manifest_path"])
+            diff_restored = audit.diff_observed_pack(
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            self.assertEqual(diff_restored["reappeared_slots"], [])
+
+            # Rollback removes partial stub directory if an error occurs mid-apply.
+            stub_plan2 = audit.plan_cleanup(
+                pack_id="stub-pack",
+                include_os_stock=False,
+                mode="stub",
+                home_dir=home,
+                data_root=droot,
+                registry_path=reg,
+                os_stock_prefixes=stock_prefixes,
+            )
+            orig_write_text = Path.write_text
+
+            def fail_marker_write(self_path, *args, **kwargs):
+                if self_path.name == audit.STUB_MARKER_FILE:
+                    raise OSError("simulated marker write failure")
+                return orig_write_text(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", fail_marker_write):
+                with self.assertRaises(OSError):
+                    audit.apply_cleanup(
+                        pack_id="stub-pack",
+                        include_os_stock=False,
+                        mode="stub",
+                        apply=True,
+                        expected_plan_sha256=stub_plan2["plan_sha256"],
+                        home_dir=home,
+                        data_root=droot,
+                        registry_path=reg,
+                        os_stock_prefixes=stock_prefixes,
+                    )
+            self.assertTrue((user_skill / "SKILL.md").is_file())
+            self.assertFalse((user_skill / audit.STUB_MARKER_FILE).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

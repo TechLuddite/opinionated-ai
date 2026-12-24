@@ -5313,6 +5313,173 @@ class PluginTests(unittest.TestCase):
         with mock.patch("encodings.punycode.punycode_decode", side_effect=OverflowError("overflow")):
             self.assertEqual(st._sanitize_strict_host("xn--bcher-kva.example"), "")
 
+    def test_skill_drift_detection_and_qml_wiring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            home = td / "home"
+            droot = td / "data"
+            reg = droot / "registry.db"
+            prefs = td / "prefs.db"
+            droot.mkdir(parents=True)
+            up = td / "up.db"
+            loc = td / "loc" / "local.db"
+            make_upstream(up, commit="a" * 40, corpus_count=3)
+
+            conn = sqlite3.connect(reg)
+            conn.executescript(
+                """
+                CREATE TABLE packs (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    upstream_db TEXT NOT NULL, local_db TEXT NOT NULL, cli_path TEXT NOT NULL DEFAULT '',
+                    pack_root TEXT NOT NULL DEFAULT '', repo_dir TEXT NOT NULL DEFAULT '',
+                    upstream_repo TEXT NOT NULL DEFAULT '', expected_routers TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO packs VALUES ('demo', 'Demo Pack', '', ?, ?, '', '', '', '', '', '2026-12-20T00:00:00Z')",
+                (str(up), str(loc)),
+            )
+            conn.commit()
+            conn.close()
+
+            # Prepare an external skill and a matching user-pack source skill.
+            sk_dir = home / ".agents" / "skills" / "sample-skill"
+            sk_dir.mkdir(parents=True)
+            sk_md = "---\nname: sample-skill\ndescription: Sample.\n---\n\n# Sample\n"
+            (sk_dir / "SKILL.md").write_text(sk_md, encoding="utf-8")
+            import hashlib
+            sk_sha = hashlib.sha256(sk_md.encode("utf-8")).hexdigest()
+
+            env_keys = ("HOME", "OPINIONATED_REGISTRY_DB", "OPINIONATED_PREFS_DB", "OPINIONATED_DATA_ROOT")
+            saved = _save_env(env_keys)
+            try:
+                os.environ["HOME"] = str(home)
+                os.environ["OPINIONATED_REGISTRY_DB"] = str(reg)
+                os.environ["OPINIONATED_PREFS_DB"] = str(prefs)
+                os.environ["OPINIONATED_DATA_ROOT"] = str(droot)
+
+                # 1. No snapshot / source / displaced manifests -> healthy and zero drift.
+                res0 = st.collect_all()
+                self.assertEqual(res0["overallHealth"], "healthy")
+                self.assertEqual(res0["skillDrift"]["totalChanges"], 0)
+                self.assertFalse(res0["skillDrift"]["hasSnapshot"])
+
+                # 2. Matching snapshot-manifest.json -> still healthy.
+                obs_dir = droot / "packs" / "installed-skills"
+                obs_dir.mkdir(parents=True)
+                snap_path = obs_dir / "snapshot-manifest.json"
+                snap_path.write_text(
+                    json.dumps({
+                        "skills": [{
+                            "slug": "agents--sample-skill",
+                            "canonical_key": f"user-actionable:{sk_dir.resolve()}",
+                            "skill_md_sha256": sk_sha,
+                            "file_hashes": {"SKILL.md": sk_sha},
+                        }],
+                    }),
+                    encoding="utf-8",
+                )
+                res1 = st.collect_all()
+                self.assertEqual(res1["overallHealth"], "healthy")
+                self.assertTrue(res1["skillDrift"]["hasSnapshot"])
+                self.assertEqual(res1["skillDrift"]["totalChanges"], 0)
+
+                # 3. Modify skill + add new skill + modify imported source + reappear displaced slot.
+                (sk_dir / "SKILL.md").write_text(sk_md + "extra\n", encoding="utf-8")
+                added_dir = home / ".grok" / "skills" / "new-grok"
+                added_dir.mkdir(parents=True)
+                (added_dir / "SKILL.md").write_text("---\nname: new-grok\ndescription: New.\n---\n", encoding="utf-8")
+
+                # Active override on agents--sample-skill triggers overrideReviews count.
+                obs_loc = obs_dir / "local" / "local.db"
+                obs_loc.parent.mkdir(parents=True)
+                lcon = sqlite3.connect(obs_loc)
+                lcon.execute(
+                    "CREATE TABLE local_entries (id TEXT PRIMARY KEY, kind TEXT NOT NULL, source_slug TEXT, active INTEGER NOT NULL)"
+                )
+                lcon.execute(
+                    "INSERT INTO local_entries VALUES ('ov-1', 'override', 'skill:agents--sample-skill', 1)"
+                )
+                lcon.commit()
+                lcon.close()
+
+                # Imported source drift.
+                demo_src_dir = droot / "packs" / "demo" / "source" / "skills" / "ext-src"
+                demo_src_dir.mkdir(parents=True)
+                (demo_src_dir / "SKILL.md").write_text(sk_md, encoding="utf-8")
+                ext_origin = td / "origin-skill"
+                ext_origin.mkdir()
+                (ext_origin / "SKILL.md").write_text(sk_md + "changed\n", encoding="utf-8")
+                (droot / "packs" / "demo" / "imported-sources.json").write_text(
+                    json.dumps({
+                        "skills": {
+                            "ext-src": {
+                                "resolved_dir": str(ext_origin),
+                                "file_hashes": {"SKILL.md": sk_sha},
+                            }
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+
+                # Reappeared displaced slot.
+                reap_path = home / ".claude" / "skills" / "ext-src"
+                reap_path.parent.mkdir(parents=True)
+                reap_path.symlink_to(ext_origin)
+                batch_dir = droot / "displaced" / "20261223T000000Z-demo"
+                batch_dir.mkdir(parents=True)
+                (batch_dir / "manifest.json").write_text(
+                    json.dumps({
+                        "status": "committed",
+                        "records": [{
+                            "entry_path": str(reap_path),
+                            "imported_pack_id": "demo",
+                            "imported_slug": "ext-src",
+                        }],
+                    }),
+                    encoding="utf-8",
+                )
+
+                res2 = st.collect_all()
+                self.assertEqual(res2["overallHealth"], "skills-drift")
+                sd = res2["skillDrift"]
+                self.assertEqual(sd["modified"], 1)
+                self.assertEqual(sd["added"], 2)  # new-grok + reappeared ext-src symlink
+                self.assertEqual(sd["removed"], 0)
+                self.assertEqual(sd["sourceDrifts"], 1)
+                self.assertEqual(sd["reappeared"], 1)
+                self.assertEqual(sd["overrideReviews"], 1)
+                self.assertEqual(sd["totalChanges"], 5)
+
+                # 4. Fail closed on symlinked/oversized/malformed manifests.
+                snap_path.unlink()
+                real_bad = td / "real-bad.json"
+                real_bad.write_text('{"skills":[]}', encoding="utf-8")
+                snap_path.symlink_to(real_bad)
+                (droot / "packs" / "demo" / "imported-sources.json").write_text(
+                    "{" * 2000 + "}" * 2000, encoding="utf-8"
+                )
+                (batch_dir / "manifest.json").unlink()
+                res3 = st.collect_all()
+                self.assertEqual(res3["overallHealth"], "healthy")
+                self.assertEqual(res3["skillDrift"]["totalChanges"], 0)
+            finally:
+                _restore_env(saved)
+
+        # Static QML wiring check for skills-drift state and allowlisted launchTab.
+        qml_text = BAR_QML.read_text(encoding="utf-8")
+        self.assertIn('"skills-drift": 1', qml_text)
+        self.assertIn("function launchTab(tabName)", qml_text)
+        self.assertIn('["upstream", "local", "maintenance", "audit", "drift"]', qml_text)
+        self.assertIn('root.launchTab("drift")', qml_text)
+        en_keys = set(json.loads((PLUGIN_DIR / "i18n" / "en.json").read_text(encoding="utf-8")))
+        da_keys = set(json.loads((PLUGIN_DIR / "i18n" / "da.json").read_text(encoding="utf-8")))
+        self.assertEqual(en_keys, da_keys)
+        for req in ("status.skillsDrift", "drift.banner", "drift.overrideReviews"):
+            self.assertIn(req, en_keys)
+
 
 if __name__ == "__main__":
     unittest.main()
