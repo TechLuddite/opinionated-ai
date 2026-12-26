@@ -110,3 +110,17 @@ Additional `skillpack.audit` CLI options:
 - `cleanup`: `--pack <id>`, `--include-os-stock` (allow displacement of matching OS stock symlinks and direct directories), `--mode {displace,stub}` (`displace` by default; `stub` backs up the original entry and writes a minimal real-directory `SKILL.md` with `.opinionated-stub.json` recognized as `managed-opinionated`), `--expected-plan-sha256 <sha256>` (checked on `--apply` and bound to `--mode`), `--apply`. For `user-actionable` and `os-stock` entries, symlinks are unlinked when their target Markdown tree matches an imported pack skill, while direct directories with extra non-Markdown files or scanner warnings are excluded.
 - `restore`: `--force` (overwrite existing destination paths; matching `.opinionated-stub.json` directories restore cleanly without `--force`), `--json`. Stamps `restored_at` on the manifest after completion.
 - `drift-summary`: emits compact counts (`added_count`, `modified_count`, `removed_count`, `source_drift_count`, `reappeared_count`, `override_review_needed_count`, `total_drift_count`) across `snapshot-manifest.json`, each user pack's `imported-sources.json`, and un-restored cleanup manifests.
+
+## Agent Memory Audit, Reader, Lint, and Reversible Purge (`skillpack/memory_audit.py`)
+
+`skillpack/memory_audit.py` inspects out-of-repo agent memory stores read-only across Markdown directories and SQLite databases (`mode=ro`), decodes Claude Code project paths with a filesystem-aware resolver (flagging orphaned directories), reports allowlisted memory toggle keys, runs tiered sensitive-data lint without returning matched secret values, reversibly purges Markdown memory files with `plan_sha256` checks and restore manifests, promotes entries into a registered pack's `local.db`, and exports redacted Markdown.
+
+```bash
+python3 -m skillpack.memory_audit audit --json
+python3 -m skillpack.memory_audit read "$ENTRY_ID" --json
+python3 -m skillpack.memory_audit purge "$MEMORY_MD_PATH" --json
+python3 -m skillpack.memory_audit purge "$MEMORY_MD_PATH" --apply --expected-plan-sha256 "$PLAN_SHA256" --json
+python3 -m skillpack.memory_audit restore "$MANIFEST_PATH"
+python3 -m skillpack.memory_audit promote "$ENTRY_ID" --pack my-pack --kind logbook --apply --json
+python3 -m skillpack.memory_audit export "$ENTRY_ID" --json
+```

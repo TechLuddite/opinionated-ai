@@ -21,6 +21,7 @@ opinionated --tab local            # open directly on Local (RW)
 opinionated --tab maintenance      # open directly on Maintenance
 opinionated --tab audit            # open directly on Skills Audit
 opinionated --tab drift            # open directly on Skills Audit -> Observed Drift
+opinionated --tab memory           # open directly on Memory Audit & Reader
 ```
 
 ## Views and Features
@@ -31,13 +32,17 @@ opinionated --tab drift            # open directly on Skills Audit -> Observed D
 4. **Skills Audit (`4`)**:
    - **Skills sub-tab**: Scans installed agent skill roots read-only across `managed-opinionated`, `user-actionable`, `os-stock`, and `plugin-managed` / `vendor-builtin` tiers, creates custom user packs (`+ New Pack`), and previews Luddite Scout checks and imports standalone skills (`Import Skill to Pack`, automatically passing `source_sha256` on apply).
    - **Observed Drift sub-tab**: Syncs read-only snapshots into the headless `installed-skills` pack, compares live installed Markdown skill trees against `snapshot-manifest.json`, lists summary entries for added or removed skills, highlights active overrides needing review, and displays colorized unified diffs per changed file for modified skills.
-   - **Cleanup sub-tab**: Previews reversible displacement plans, applies cleanup with verified `plan_sha256` digests to create a backup `manifest.json`, and restores displaced backups (`Restore Last Batch`).
+   - **Cleanup sub-tab**: Previews reversible displacement or thin real-directory stub replacement plans, applies cleanup with verified `plan_sha256` digests to create a backup `manifest.json`, and restores displaced backups (`Restore Last Batch`).
+5. **Memory (`5`)**:
+   - **Reader sub-tab**: Scans installed agent memory stores read-only (Markdown memories and internal SQLite stores opened `mode=ro`), groups entries by project path (highlighting orphaned paths), surfaces tiered sensitive-data lint counts without exposing raw secret text, renders Markdown bodies, promotes entries to `local.db`, copies redacted Markdown, and stages Markdown files for reversible purge.
+   - **Toggles & Storage sub-tab**: Reports allowlisted memory toggle status, controlling config file/key, disable instructions, and shallow storage inventories per agent.
+   - **Purge sub-tab**: Previews reversible Markdown purge plans (`plan_sha256`), moves staged files into `purged-memories/` with a restore manifest, and restores purged batches.
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` / `4` | Switch between Upstream (RO), Local (RW), Maintenance, and Skills Audit |
+| `1` / `2` / `3` / `4` / `5` | Switch between Upstream (RO), Local (RW), Maintenance, Skills Audit, and Memory |
 | `/` or `Ctrl+K` | Focus the search or audit filter field |
 | `Up` / `Down` | Move through the active Upstream or Local list |
 | `Ctrl+N` | Create a new local entry |

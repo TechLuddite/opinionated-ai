@@ -12125,6 +12125,83 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
         QVERIFY(!QFileInfo::exists(skillDir + "/.opinionated-stub.json"));
         QVERIFY(QFileInfo::exists(skillDir + "/SKILL.md"));
     }
+
+    void memoryAuditPurgePromoteAndTab() {
+        IsolatedEnvGuard env(false);
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        QVERIFY(QDir().mkpath(env.xdgData() + "/opinionated"));
+        auto writeFile = [](const QString &path, const QByteArray &data) {
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                return false;
+            return f.write(data) == data.size();
+        };
+
+        const QString projDir = env.home() + "/demo-proj";
+        QVERIFY(QDir().mkpath(projDir));
+        const QString encProj = QString(projDir).replace('/', '-');
+        const QString memDir = env.home() + "/.claude/projects/" + encProj + "/memory";
+        QVERIFY(QDir().mkpath(memDir));
+        const QString memFile = memDir + "/note.md";
+        QVERIFY(writeFile(memFile, "# Demo Memory\n\nRemember to run tests.\n"));
+
+        Backend backend(regPath, nullptr, false);
+        backend.runInitUserPack("mem-pack", "Memory Pack", "Memory promote test pack");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+
+        backend.runMemoryAudit();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.memoryReport().value("summary").toMap().value("total_entries").toInt(), 1);
+        const QString entryId = backend.memoryReport().value("entries").toList().first().toMap().value("id").toString();
+        QVERIFY(!entryId.isEmpty());
+
+        // Apply without preview refuses cleanly.
+        backend.runApplyMemoryPurge({memFile});
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("purge preview"));
+
+        // Preview + apply + restore.
+        backend.runPlanMemoryPurge({memFile});
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        backend.runApplyMemoryPurge({memFile});
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(!QFileInfo::exists(memFile));
+        const QString manifestPath = backend.lastMemoryPurgeManifest();
+        QVERIFY(!manifestPath.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+
+        backend.runRestoreMemoryPurge(manifestPath, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(QFileInfo::exists(memFile));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+
+        // Promote into local.db.
+        backend.runPromoteMemory(entryId, "mem-pack", "logbook", false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(backend.notice().contains("Promoted memory"));
+
+        // Verify QML loads tabMemory with initialTab="memory".
+        Theme theme;
+        Translator translator;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("initialTab", QStringLiteral("memory"));
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window != nullptr);
+        QCOMPARE(window->property("mode").toInt(), 4);
+        QVERIFY(item(window->contentItem(), "tabMemory") != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+    }
 };
 
 QTEST_MAIN(OpinionatedTests)

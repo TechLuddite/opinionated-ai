@@ -64,10 +64,42 @@ ApplicationWindow {
             Qt.openUrlExternally(link)
     }
 
-    // 0 = Upstream (RO), 1 = Local (RW), 2 = Maintenance & Packs, 3 = Skills Audit
-    property int mode: initialTab === "local" ? 1 : (initialTab === "maintenance" ? 2 : ((initialTab === "audit" || initialTab === "drift") ? 3 : 0))
+    // 0 = Upstream (RO), 1 = Local (RW), 2 = Maintenance & Packs, 3 = Skills Audit, 4 = Memory
+    property int mode: initialTab === "local" ? 1 : (initialTab === "maintenance" ? 2 : ((initialTab === "audit" || initialTab === "drift") ? 3 : (initialTab === "memory" ? 4 : 0)))
     property bool compactDetailOpen: false
     property int draftReturnMode: -1
+
+    // Agent Memory Audit & Reader UI state
+    property int memorySubTab: 0
+    property string memoryFilter: "all"
+    property string memoryAgentFilter: "all"
+    property string memorySearch: ""
+    property int selectedMemoryIdx: 0
+    property var stagedPurgePaths: []
+    property string promoteMemoryEntryId: ""
+    property string promoteMemoryTitle: ""
+    property bool promoteMemoryHasHighLint: false
+    property bool promoteAllowSensitive: false
+    property string promoteKind: "logbook"
+
+    readonly property bool memoryPurgePlanMatches: {
+        var plan = backend.memoryPurgePlan || ({})
+        if (plan.plan_sha256 === undefined || plan.apply)
+            return false
+        var staged = (win.stagedPurgePaths || []).slice().sort()
+        var items = plan.items || []
+        var planned = []
+        for (var i = 0; i < items.length; ++i)
+            planned.push(String(items[i].entry_path || ""))
+        planned.sort()
+        if (staged.length === 0 || staged.length !== planned.length)
+            return false
+        for (var j = 0; j < staged.length; ++j) {
+            if (staged[j] !== planned[j])
+                return false
+        }
+        return true
+    }
 
     // Skills Audit & Observed Mirror UI state
     property int auditSubTab: initialTab === "drift" ? 1 : 0
@@ -100,6 +132,8 @@ ApplicationWindow {
     onModeChanged: {
         if (win.mode === 3 && backend.auditReport.summary === undefined && !backend.auditBusy && !backend.busy)
             backend.runSkillAudit()
+        else if (win.mode === 4 && backend.memoryReport.summary === undefined && !backend.auditBusy && !backend.busy)
+            backend.runMemoryAudit()
     }
 
     // Local editor form state
@@ -144,6 +178,7 @@ ApplicationWindow {
         || addPackDialog.opened
         || newPackDialog.opened
         || importSkillDialog.opened
+        || promoteMemoryDialog.opened
         || auditConfirmDialog.opened
         || deleteConfirmDialog.opened
         || maintConfirmDialog.opened
@@ -733,6 +768,74 @@ ApplicationWindow {
         return kind || ""
     }
 
+    function isPurgeStaged(pathStr) {
+        return (win.stagedPurgePaths || []).indexOf(String(pathStr || "")) >= 0
+    }
+
+    function togglePurgeStage(pathStr) {
+        var p = String(pathStr || "")
+        if (!p)
+            return
+        var next = (win.stagedPurgePaths || []).slice()
+        var idx = next.indexOf(p)
+        if (idx >= 0)
+            next.splice(idx, 1)
+        else
+            next.push(p)
+        win.stagedPurgePaths = next
+        backend.clearMemoryPurgePlan()
+    }
+
+    function filteredMemories() {
+        var all = (backend.memoryReport && backend.memoryReport.entries) || []
+        var q = String(win.memorySearch || "").trim().toLowerCase()
+        var out = []
+        for (var i = 0; i < all.length; ++i) {
+            var e = all[i]
+            if (win.memoryAgentFilter !== "all" && (e.agent || "") !== win.memoryAgentFilter)
+                continue
+            if (win.memoryFilter === "orphans" && (e.scope || "") !== "orphaned")
+                continue
+            if (win.memoryFilter === "lint" && (e.lint_max_severity || "none") === "none")
+                continue
+            if (q !== "") {
+                var hay = ((e.title || "") + " " + (e.agent || "") + " " + (e.project_path || "") + " " + (e.body || "")).toLowerCase()
+                if (hay.indexOf(q) < 0)
+                    continue
+            }
+            out.push(e)
+        }
+        if (win.memoryFilter === "project") {
+            out.sort(function(a, b) {
+                var ap = a.project_path || "~global"
+                var bp = b.project_path || "~global"
+                if (ap !== bp)
+                    return ap.localeCompare(bp)
+                return String(a.agent || "").localeCompare(String(b.agent || ""))
+            })
+        }
+        return out
+    }
+
+    function openPromoteMemoryDialog(entry) {
+        if (!entry)
+            return
+        win.promoteMemoryEntryId = entry.id || ""
+        win.promoteMemoryTitle = entry.title || ""
+        win.promoteMemoryHasHighLint = (entry.lint_max_severity === "high")
+        win.promoteAllowSensitive = false
+        win.promoteKind = "logbook"
+        promoteMemoryDialog.open()
+    }
+
+    function lintBadgeColor(sev) {
+        if (sev === "high")
+            return win.dangerColor
+        if (sev === "medium")
+            return win.warnColor
+        return win.mutedColor
+    }
+
     function runConfirmedAuditAction() {
         const act = win.pendingAuditConfirmAction
         win.pendingAuditConfirmAction = ""
@@ -742,6 +845,11 @@ ApplicationWindow {
             backend.runApplyCleanup(win.pendingCleanupPackId, win.pendingCleanupIncludeOsStock, win.pendingCleanupMode)
         else if (act === "restore-cleanup" && backend.lastCleanupManifest !== "")
             backend.runRestoreCleanup(backend.lastCleanupManifest, false)
+        else if (act === "apply-memory-purge") {
+            backend.runApplyMemoryPurge(win.stagedPurgePaths)
+            win.stagedPurgePaths = []
+        } else if (act === "restore-memory-purge" && backend.lastMemoryPurgeManifest !== "")
+            backend.runRestoreMemoryPurge(backend.lastMemoryPurgeManifest, false)
     }
 
     function openCleanupDialogConfirm(applyMode) {
@@ -784,6 +892,8 @@ ApplicationWindow {
         loadLocalEditorFromSelection()
         if (win.mode === 3 && backend.auditReport.summary === undefined && !backend.auditBusy && !backend.busy)
             backend.runSkillAudit()
+        else if (win.mode === 4 && backend.memoryReport.summary === undefined && !backend.auditBusy && !backend.busy)
+            backend.runMemoryAudit()
     }
 
     // Keyboard shortcuts
@@ -791,6 +901,7 @@ ApplicationWindow {
     Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 1; win.compactDetailOpen = false }) }
     Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 2; win.compactDetailOpen = false }) }
     Shortcut { sequence: "4"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 3; win.compactDetailOpen = false }) }
+    Shortcut { sequence: "5"; enabled: !win.typing; onActivated: win.guardDirty(function() { win.mode = 4; win.compactDetailOpen = false }) }
     Shortcut {
         sequence: "/"
         enabled: !win.typing && (win.mode < 2 || (win.mode === 3 && win.auditSubTab === 0))
@@ -1004,7 +1115,7 @@ ApplicationWindow {
                             }
                         }
 
-                        // Segmented 4-mode switcher
+                        // Segmented 5-mode switcher
                         RowLayout {
                             spacing: 6
 
@@ -1013,7 +1124,8 @@ ApplicationWindow {
                                     { idx: 0, obj: "tabUpstream", label: qsTr("Upstream (RO)") },
                                     { idx: 1, obj: "tabLocal", label: qsTr("Local (RW)") },
                                     { idx: 2, obj: "tabMaintenance", label: qsTr("Maintenance") },
-                                    { idx: 3, obj: "tabAudit", label: qsTr("Skills Audit") }
+                                    { idx: 3, obj: "tabAudit", label: qsTr("Skills Audit") },
+                                    { idx: 4, obj: "tabMemory", label: qsTr("Memory") }
                                 ]
 
                                 delegate: UiBtn {
@@ -3637,6 +3749,519 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // =========================================================
+                // MODE 4: AGENT MEMORY AUDIT, READER, TOGGLES, LINT & PURGE
+                // =========================================================
+                Item {
+                    id: memoryView
+                    readonly property var memoryList: win.filteredMemories()
+                    readonly property var selectedMemory: (win.selectedMemoryIdx >= 0 && win.selectedMemoryIdx < memoryList.length)
+                        ? memoryList[win.selectedMemoryIdx] : null
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 0
+
+                        // Toolbar
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 44
+                            color: win.surfaceColor
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                spacing: 8
+
+                                UiBtn {
+                                    objectName: "scanMemoryBtn"
+                                    compact: true
+                                    accentFill: true
+                                    enabled: !backend.auditBusy && !backend.busy
+                                    text: qsTr("Scan Memories")
+                                    onClicked: backend.runMemoryAudit()
+                                }
+
+                                Repeater {
+                                    model: [
+                                        { idx: 0, label: qsTr("Reader") },
+                                        { idx: 1, label: qsTr("Toggles & Storage") },
+                                        { idx: 2, label: qsTr("Purge (%1)").arg(win.stagedPurgePaths.length) }
+                                    ]
+                                    delegate: UiBtn {
+                                        required property var modelData
+                                        compact: true
+                                        accentFill: win.memorySubTab === modelData.idx
+                                        subtle: win.memorySubTab !== modelData.idx
+                                        text: modelData.label
+                                        onClicked: win.memorySubTab = modelData.idx
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                Label {
+                                    visible: backend.memoryReport.summary !== undefined
+                                    textFormat: Text.PlainText
+                                    font.pixelSize: win.px(10.5)
+                                    color: win.mutedColor
+                                    text: qsTr("Entries: %1 · Orphans: %2 · High lint: %3")
+                                        .arg((backend.memoryReport.summary && backend.memoryReport.summary.total_entries) || 0)
+                                        .arg((backend.memoryReport.summary && backend.memoryReport.summary.orphan_entries) || 0)
+                                        .arg((backend.memoryReport.summary && backend.memoryReport.summary.lint_high_entries) || 0)
+                                }
+                            }
+                        }
+
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderColor; opacity: 0.35 }
+
+                        StackLayout {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            currentIndex: win.memorySubTab
+
+                            // -------- Memory Sub-view 0: Reader --------
+                            RowLayout {
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.preferredWidth: win.compactWidth ? 260 : 340
+                                    Layout.fillHeight: true
+                                    color: win.surfaceColor
+
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        spacing: 6
+
+                                        UiField {
+                                            id: memorySearchField
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Filter memories...")
+                                            text: win.memorySearch
+                                            onTextChanged: {
+                                                win.memorySearch = text
+                                                win.selectedMemoryIdx = 0
+                                            }
+                                        }
+
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            Repeater {
+                                                model: [
+                                                    { key: "all", label: qsTr("All") },
+                                                    { key: "project", label: qsTr("By Project") },
+                                                    { key: "orphans", label: qsTr("Orphans") },
+                                                    { key: "lint", label: qsTr("Lint") }
+                                                ]
+                                                delegate: UiBtn {
+                                                    required property var modelData
+                                                    compact: true
+                                                    accentFill: win.memoryFilter === modelData.key
+                                                    subtle: win.memoryFilter !== modelData.key
+                                                    text: modelData.label
+                                                    onClicked: {
+                                                        win.memoryFilter = modelData.key
+                                                        win.selectedMemoryIdx = 0
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        UiCombo {
+                                            Layout.fillWidth: true
+                                            model: {
+                                                var opts = ["all"]
+                                                var bag = (backend.memoryReport && backend.memoryReport.by_agent) || []
+                                                for (var i = 0; i < bag.length; ++i)
+                                                    opts.push(bag[i].agent)
+                                                return opts
+                                            }
+                                            onActivated: function(idx) {
+                                                if (idx >= 0 && idx < model.length) {
+                                                    win.memoryAgentFilter = model[idx]
+                                                    win.selectedMemoryIdx = 0
+                                                }
+                                            }
+                                        }
+
+                                        ListView {
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            spacing: 3
+                                            model: memoryView.memoryList
+                                            ScrollBar.vertical: ScrollBar {}
+
+                                            delegate: Rectangle {
+                                                required property var modelData
+                                                required property int index
+                                                width: ListView.view.width - 4
+                                                implicitHeight: memRowCol.implicitHeight + 10
+                                                radius: Math.min(4, theme.radius)
+                                                color: index === win.selectedMemoryIdx ? win.selectedRowBg : "transparent"
+                                                border.width: index === win.selectedMemoryIdx ? 1 : 0
+                                                border.color: win.subtleBorder
+
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    onClicked: win.selectedMemoryIdx = index
+                                                }
+
+                                                ColumnLayout {
+                                                    id: memRowCol
+                                                    anchors.fill: parent
+                                                    anchors.margins: 5
+                                                    spacing: 2
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 6
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            textFormat: Text.PlainText
+                                                            elide: Text.ElideRight
+                                                            font.pixelSize: win.px(11)
+                                                            font.weight: Font.DemiBold
+                                                            color: theme.foreground
+                                                            text: modelData.title || ""
+                                                        }
+                                                        Label {
+                                                            visible: (modelData.lint_max_severity || "none") !== "none"
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: win.px(9.5)
+                                                            font.weight: Font.DemiBold
+                                                            color: win.lintBadgeColor(modelData.lint_max_severity)
+                                                            text: modelData.lint_max_severity || ""
+                                                        }
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        textFormat: Text.PlainText
+                                                        elide: Text.ElideRight
+                                                        font.pixelSize: win.px(10)
+                                                        color: win.mutedColor
+                                                        text: qsTr("%1 · %2 · ~%3 tok")
+                                                            .arg(modelData.agent || "")
+                                                            .arg(modelData.scope || "")
+                                                            .arg(modelData.est_tokens || 0)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: memoryView.memoryList.length === 0
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(11)
+                                            color: win.mutedColor
+                                            text: backend.memoryReport.summary === undefined
+                                                ? qsTr("Click Scan Memories to inspect agent memory stores.")
+                                                : qsTr("No matching memory entries.")
+                                        }
+                                    }
+                                }
+
+                                Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: win.borderColor; opacity: 0.35 }
+
+                                Flickable {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    contentWidth: width
+                                    contentHeight: memDetailCol.implicitHeight + 20
+                                    clip: true
+                                    ScrollBar.vertical: ScrollBar {}
+
+                                    ColumnLayout {
+                                        id: memDetailCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.top: parent.top
+                                        anchors.margins: 12
+                                        spacing: 8
+
+                                        Label {
+                                            visible: memoryView.selectedMemory === null
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(12)
+                                            color: win.mutedColor
+                                            text: qsTr("Select a memory entry to read its contents, lint report, and actions.")
+                                        }
+
+                                        ColumnLayout {
+                                            visible: memoryView.selectedMemory !== null
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            readonly property var me: memoryView.selectedMemory || ({})
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(15)
+                                                font.weight: Font.DemiBold
+                                                color: theme.foreground
+                                                wrapMode: Text.Wrap
+                                                text: parent.me.title || ""
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                wrapMode: Text.WrapAnywhere
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(10.5)
+                                                color: win.mutedColor
+                                                text: qsTr("Source: %1 (%2) · %3")
+                                                    .arg(parent.me.agent || "")
+                                                    .arg(parent.me.storage_kind || "")
+                                                    .arg(backend.formatDisplayPath(parent.me.source_path || ""))
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: !!(parent.me.project_path && parent.me.project_path !== "")
+                                                wrapMode: Text.WrapAnywhere
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(10.5)
+                                                color: parent.me.project_exists ? win.okColor : win.warnColor
+                                                text: qsTr("Project: %1 (%2)")
+                                                    .arg(backend.formatDisplayPath(parent.me.project_path || ""))
+                                                    .arg(parent.me.project_exists ? qsTr("exists") : qsTr("orphaned"))
+                                            }
+
+                                            Flow {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+
+                                                UiBtn {
+                                                    compact: true
+                                                    accentFill: true
+                                                    enabled: !backend.auditBusy && !backend.busy && backend.packs.length > 0
+                                                    text: qsTr("Promote to Local DB")
+                                                    onClicked: win.openPromoteMemoryDialog(memoryView.selectedMemory)
+                                                }
+                                                UiBtn {
+                                                    compact: true
+                                                    enabled: !backend.auditBusy && !backend.busy
+                                                    text: qsTr("Copy Markdown")
+                                                    onClicked: backend.exportMemoryToClipboard(memoryView.selectedMemory.id || "")
+                                                }
+                                                UiBtn {
+                                                    compact: true
+                                                    visible: !!(memoryView.selectedMemory && memoryView.selectedMemory.purgeable)
+                                                    text: (memoryView.selectedMemory && win.isPurgeStaged(memoryView.selectedMemory.source_path))
+                                                        ? qsTr("Unstage Purge")
+                                                        : qsTr("Stage for Purge")
+                                                    onClicked: win.togglePurgeStage(memoryView.selectedMemory.source_path || "")
+                                                }
+                                            }
+
+                                            Repeater {
+                                                model: parent.me.lint_findings || []
+                                                delegate: Label {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(10.5)
+                                                    color: win.lintBadgeColor(modelData.severity || "low")
+                                                    text: qsTr("Lint [%1]: %2 (%3 match(es))")
+                                                        .arg(modelData.severity || "")
+                                                        .arg(modelData.rule || "")
+                                                        .arg(modelData.count || 0)
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                implicitHeight: memBodyEdit.implicitHeight + 16
+                                                radius: Math.min(4, theme.radius)
+                                                color: win.surfaceColor
+                                                border.color: win.subtleBorder
+
+                                                TextEdit {
+                                                    id: memBodyEdit
+                                                    anchors.fill: parent
+                                                    anchors.margins: 8
+                                                    readOnly: true
+                                                    selectByMouse: true
+                                                    wrapMode: TextEdit.Wrap
+                                                    textFormat: TextEdit.RichText
+                                                    color: theme.foreground
+                                                    font.family: theme.fontFamily
+                                                    font.pixelSize: win.px(11)
+                                                    text: backend.renderMarkdown(memoryView.selectedMemory ? (memoryView.selectedMemory.body || "") : "", win.markdownPalette)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // -------- Memory Sub-view 1: Toggles & Storage --------
+                            Flickable {
+                                contentWidth: width
+                                contentHeight: toggleCol.implicitHeight + 24
+                                clip: true
+                                ScrollBar.vertical: ScrollBar {}
+
+                                ColumnLayout {
+                                    id: toggleCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 12
+                                    spacing: 8
+
+                                    Repeater {
+                                        model: (backend.memoryReport && backend.memoryReport.toggles) || []
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            implicitHeight: togInner.implicitHeight + 14
+                                            radius: Math.min(4, theme.radius)
+                                            color: win.surfaceColor
+                                            border.color: win.subtleBorder
+
+                                            ColumnLayout {
+                                                id: togInner
+                                                anchors.fill: parent
+                                                anchors.margins: 7
+                                                spacing: 3
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    Label {
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: win.px(12)
+                                                        font.weight: Font.DemiBold
+                                                        color: theme.foreground
+                                                        text: modelData.agent || ""
+                                                    }
+                                                    Item { Layout.fillWidth: true }
+                                                    Label {
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: win.px(10.5)
+                                                        color: modelData.memory_status === "disabled" ? win.okColor : win.mutedColor
+                                                        text: modelData.memory_status || "default"
+                                                    }
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.WrapAnywhere
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(10)
+                                                    color: win.mutedColor
+                                                    text: backend.formatDisplayPath(modelData.config_path || "") + " · " + (modelData.config_key || "")
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(10.5)
+                                                    color: theme.foreground
+                                                    text: backend.formatDisplayText(modelData.disable_hint || "")
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    textFormat: Text.PlainText
+                                                    font.pixelSize: win.px(10)
+                                                    color: win.mutedColor
+                                                    text: backend.formatDisplayText(modelData.inventory_notes || "")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // -------- Memory Sub-view 2: Reversible Purge --------
+                            Flickable {
+                                contentWidth: width
+                                contentHeight: memPurgeCol.implicitHeight + 24
+                                clip: true
+                                ScrollBar.vertical: ScrollBar {}
+
+                                ColumnLayout {
+                                    id: memPurgeCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 12
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        UiBtn {
+                                            compact: true
+                                            enabled: !backend.auditBusy && !backend.busy && win.stagedPurgePaths.length > 0
+                                            text: qsTr("Preview Purge")
+                                            onClicked: backend.runPlanMemoryPurge(win.stagedPurgePaths)
+                                        }
+                                        UiBtn {
+                                            compact: true
+                                            accentFill: true
+                                            enabled: !backend.auditBusy && !backend.busy && win.memoryPurgePlanMatches
+                                            text: qsTr("Apply Purge")
+                                            onClicked: win.askAuditConfirm(
+                                                "apply-memory-purge",
+                                                qsTr("Apply reversible memory purge?"),
+                                                qsTr("Staged Markdown memory files will be moved into the purged-memories backup directory with a restore manifest.")
+                                            )
+                                        }
+                                        UiBtn {
+                                            compact: true
+                                            enabled: !backend.auditBusy && !backend.busy && backend.lastMemoryPurgeManifest !== ""
+                                            text: qsTr("Restore Last Purge")
+                                            onClicked: win.askAuditConfirm(
+                                                "restore-memory-purge",
+                                                qsTr("Restore last purged memory batch?"),
+                                                qsTr("This moves backed-up Markdown memory files back to their original locations from %1.")
+                                                    .arg(backend.formatDisplayPath(backend.lastMemoryPurgeManifest))
+                                            )
+                                        }
+                                    }
+
+                                    Label {
+                                        visible: win.stagedPurgePaths.length === 0
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: win.px(11)
+                                        color: win.mutedColor
+                                        text: qsTr("Stage Markdown memory files in the Reader tab to preview reversible purge.")
+                                    }
+
+                                    Repeater {
+                                        model: win.stagedPurgePaths
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            implicitHeight: stLbl.implicitHeight + 8
+                                            radius: Math.min(4, theme.radius)
+                                            color: win.surfaceColor
+                                            border.color: win.subtleBorder
+
+                                            Label {
+                                                id: stLbl
+                                                anchors.fill: parent
+                                                anchors.margins: 4
+                                                wrapMode: Text.WrapAnywhere
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: win.px(10.5)
+                                                color: theme.foreground
+                                                text: backend.formatDisplayPath(String(modelData))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -3667,7 +4292,7 @@ ApplicationWindow {
                             ? qsTr("Working: %1...").arg(backend.busy ? backend.busyAction : backend.auditBusyAction)
                             : ((backend.lastError !== "" ? backend.lastError
                                 : (backend.auditError !== "" ? backend.auditError
-                                    : (backend.notice !== "" ? backend.notice : qsTr("1/2/3/4 tabs · / search · Ctrl+N new · Ctrl+S save · Esc cancel · ? help")))))
+                                    : (backend.notice !== "" ? backend.notice : qsTr("1/2/3/4/5 tabs · / search · Ctrl+N new · Ctrl+S save · Esc cancel · ? help")))))
                     }
                 }
             }
@@ -4133,6 +4758,75 @@ ApplicationWindow {
         }
     }
 
+    // Promote audited agent memory entry into a registered pack's local.db
+    Dialog {
+        id: promoteMemoryDialog
+        objectName: "promoteMemoryDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: qsTr("Promote Memory to Local DB")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: win.subtleBorder
+            radius: theme.radius
+        }
+        standardButtons: Dialog.Cancel
+
+        ColumnLayout {
+            implicitWidth: 420
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                font.weight: Font.DemiBold
+                color: theme.foreground
+                text: win.promoteMemoryTitle
+            }
+
+            UiCombo {
+                id: promotePackCombo
+                Layout.fillWidth: true
+                model: backend.packs
+                textRole: "name"
+            }
+
+            UiCombo {
+                id: promoteKindCombo
+                Layout.fillWidth: true
+                model: ["logbook", "env", "device", "override"]
+                onActivated: function(idx) {
+                    if (idx >= 0 && idx < model.length)
+                        win.promoteKind = model[idx]
+                }
+            }
+
+            CheckBox {
+                visible: win.promoteMemoryHasHighLint
+                checked: win.promoteAllowSensitive
+                text: qsTr("Allow high-severity lint findings")
+                onToggled: win.promoteAllowSensitive = checked
+            }
+
+            UiBtn {
+                accentFill: true
+                Layout.alignment: Qt.AlignRight
+                enabled: !backend.auditBusy && !backend.busy && backend.packs.length > 0
+                text: qsTr("Promote")
+                onClicked: {
+                    var pid = (promotePackCombo.currentIndex >= 0 && promotePackCombo.currentIndex < backend.packs.length)
+                        ? backend.packs[promotePackCombo.currentIndex].id : ""
+                    if (pid)
+                        backend.runPromoteMemory(win.promoteMemoryEntryId, pid, win.promoteKind, win.promoteAllowSensitive, true)
+                    promoteMemoryDialog.close()
+                }
+            }
+        }
+    }
+
     // Confirmation dialog for Skills Audit / Observed Mirror / Cleanup actions
     Dialog {
         id: auditConfirmDialog
@@ -4198,7 +4892,7 @@ ApplicationWindow {
                 font.pixelSize: win.px(14)
                 color: theme.foreground
             }
-            Label { text: qsTr("1 / 2 / 3 / 4  Switch Upstream, Local, Maintenance, Audit"); textFormat: Text.PlainText; color: theme.foreground }
+            Label { text: qsTr("1 / 2 / 3 / 4 / 5  Switch Upstream, Local, Maintenance, Audit, Memory"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("/ or Ctrl+K  Focus search"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("Up / Down  Move through list"); textFormat: Text.PlainText; color: theme.foreground }
             Label { text: qsTr("Ctrl+N  Create new local entry"); textFormat: Text.PlainText; color: theme.foreground }
