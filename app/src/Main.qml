@@ -371,6 +371,114 @@ ApplicationWindow {
         }
     }
 
+    component UiWheelScroll: WheelHandler {
+        id: wheelHandler
+        required property Flickable targetFlickable
+        property real wheelStepPx: 140
+        property real touchpadScale: 2.8
+        property real flickDecel: 2200
+        property real maxVelocity: 5500
+
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        target: null
+
+        property real _emaVelocity: 0
+        property double _lastMs: 0
+
+        function _applyFlickSettings() {
+            if (!targetFlickable)
+                return
+            targetFlickable.flickDeceleration = flickDecel
+            targetFlickable.maximumFlickVelocity = maxVelocity
+            targetFlickable.boundsBehavior = Flickable.StopAtBounds
+        }
+
+        Component.onCompleted: _applyFlickSettings()
+        onTargetFlickableChanged: _applyFlickSettings()
+
+        property Timer _coastTimer: Timer {
+            id: coastTimer
+            interval: 45
+            repeat: false
+            onTriggered: {
+                const fl = wheelHandler.targetFlickable
+                if (!fl || fl.contentHeight <= fl.height)
+                    return
+                const vel = wheelHandler._emaVelocity
+                wheelHandler._emaVelocity = 0
+                if (Math.abs(vel) < 160)
+                    return
+                const clamped = Math.max(-wheelHandler.maxVelocity, Math.min(wheelHandler.maxVelocity, vel * 0.95))
+                fl.flick(0, clamped)
+            }
+        }
+
+        onWheel: function(event) {
+            const fl = targetFlickable
+            if (!fl || fl.contentHeight <= fl.height) {
+                event.accepted = false
+                return
+            }
+            fl.flickDeceleration = flickDecel
+            fl.maximumFlickVelocity = maxVelocity
+            fl.boundsBehavior = Flickable.StopAtBounds
+
+            const now = Date.now()
+            const dtMs = _lastMs > 0 ? (now - _lastMs) : 16
+            _lastMs = now
+
+            const minY = fl.originY
+            const maxY = fl.originY + Math.max(0, fl.contentHeight - fl.height)
+
+            if (event.pixelDelta.y !== 0) {
+                fl.cancelFlick()
+                const delta = event.pixelDelta.y * touchpadScale
+                const nextY = Math.max(minY, Math.min(maxY, fl.contentY - delta))
+                fl.contentY = nextY
+
+                const clampedDt = Math.max(4, Math.min(80, dtMs))
+                const instVel = (delta / clampedDt) * 1000.0
+                if (dtMs > 120 || (_emaVelocity !== 0 && ((_emaVelocity > 0) !== (instVel > 0))))
+                    _emaVelocity = instVel
+                else
+                    _emaVelocity = _emaVelocity * 0.55 + instVel * 0.45
+
+                if ((_emaVelocity < 0 && fl.contentY >= maxY - 0.5)
+                    || (_emaVelocity > 0 && fl.contentY <= minY + 0.5)) {
+                    _emaVelocity = 0
+                    coastTimer.stop()
+                } else {
+                    coastTimer.restart()
+                }
+                event.accepted = true
+                return
+            }
+
+            if (event.angleDelta.y !== 0) {
+                coastTimer.stop()
+                _emaVelocity = 0
+                const notches = event.angleDelta.y / 120.0
+                const dir = notches > 0 ? 1 : -1
+                const stepDist = Math.abs(notches) * wheelStepPx * theme.textScale
+                // In Flickable, verticalVelocity > 0 means contentY is increasing (scrolling down),
+                // whereas flick(0, yVel) uses negative yVel to increase contentY.
+                const curFlickVel = fl.flicking ? -fl.verticalVelocity : 0
+                const sameDir = (curFlickVel * dir) > 0
+                const baseSq = sameDir ? (curFlickVel * curFlickVel) : 0
+                const nextSpeed = Math.min(maxVelocity, Math.sqrt(baseSq + 2.0 * flickDecel * stepDist))
+                if ((dir < 0 && fl.contentY >= maxY - 0.5) || (dir > 0 && fl.contentY <= minY + 0.5)) {
+                    fl.cancelFlick()
+                } else {
+                    fl.flick(0, dir * nextSpeed)
+                }
+                event.accepted = true
+                return
+            }
+
+            event.accepted = false
+        }
+    }
+
     function loadLocalEditorFromSelection() {
         var sel = backend.selectedLocal
         localEditingNew = false
@@ -1354,6 +1462,8 @@ ApplicationWindow {
                                         clip: true
                                         spacing: 2
                                         model: backend.upstreamItems
+                                        ScrollBar.vertical: ScrollBar {}
+                                        UiWheelScroll { targetFlickable: upstreamList }
                                         delegate: Rectangle {
                                             id: upRow
                                             required property int index
@@ -1506,6 +1616,7 @@ ApplicationWindow {
                                 }
 
                                 Flickable {
+                                    id: upstreamDetailFlick
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
@@ -1513,6 +1624,7 @@ ApplicationWindow {
                                     clip: true
                                     visible: !!backend.selectedUpstream.id
                                     ScrollBar.vertical: ScrollBar {}
+                                    UiWheelScroll { targetFlickable: upstreamDetailFlick }
 
                                     ColumnLayout {
                                         id: upDetailCol
@@ -2020,6 +2132,8 @@ ApplicationWindow {
                                         clip: true
                                         spacing: 2
                                         model: backend.localItems
+                                        ScrollBar.vertical: ScrollBar {}
+                                        UiWheelScroll { targetFlickable: localList }
                                         delegate: Rectangle {
                                             id: locRow
                                             required property int index
@@ -2221,12 +2335,14 @@ ApplicationWindow {
                                 }
 
                                 Flickable {
+                                    id: localEditorFlick
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
                                     contentHeight: editorForm.implicitHeight + 12
                                     clip: true
                                     ScrollBar.vertical: ScrollBar {}
+                                    UiWheelScroll { targetFlickable: localEditorFlick }
 
                                     ColumnLayout {
                                         id: editorForm
@@ -2456,12 +2572,14 @@ ApplicationWindow {
                 // ==================== MODE 2: MAINTENANCE & PACKS ====================
                 Item {
                     Flickable {
+                        id: maintenanceFlick
                         anchors.fill: parent
                         anchors.margins: 12
                         contentWidth: width
                         contentHeight: maintCol.implicitHeight + 8
                         clip: true
                         ScrollBar.vertical: ScrollBar {}
+                        UiWheelScroll { targetFlickable: maintenanceFlick }
 
                         ColumnLayout {
                             id: maintCol
@@ -3104,6 +3222,7 @@ ApplicationWindow {
                                             spacing: 3
                                             model: auditView.auditSkillsList
                                             ScrollBar.vertical: ScrollBar {}
+                                            UiWheelScroll { targetFlickable: auditSkillList }
 
                                             delegate: Rectangle {
                                                 required property var modelData
@@ -3185,12 +3304,14 @@ ApplicationWindow {
 
                                 // Right skill detail + actions
                                 Flickable {
+                                    id: auditDetailFlick
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
                                     contentHeight: skDetailCol.implicitHeight + 20
                                     clip: true
                                     ScrollBar.vertical: ScrollBar {}
+                                    UiWheelScroll { targetFlickable: auditDetailFlick }
 
                                     ColumnLayout {
                                         id: skDetailCol
@@ -3444,6 +3565,7 @@ ApplicationWindow {
                                             spacing: 3
                                             model: auditView.driftList
                                             ScrollBar.vertical: ScrollBar {}
+                                            UiWheelScroll { targetFlickable: driftListView }
 
                                             delegate: Rectangle {
                                                 required property var modelData
@@ -3619,6 +3741,7 @@ ApplicationWindow {
                                     }
 
                                     Flickable {
+                                        id: driftDiffFlick
                                         Layout.fillWidth: true
                                         Layout.fillHeight: true
                                         Layout.leftMargin: 10
@@ -3628,6 +3751,7 @@ ApplicationWindow {
                                         contentHeight: diffHtmlEdit.implicitHeight + 12
                                         clip: true
                                         ScrollBar.vertical: ScrollBar {}
+                                        UiWheelScroll { targetFlickable: driftDiffFlick }
 
                                         TextEdit {
                                             id: diffHtmlEdit
@@ -3652,10 +3776,12 @@ ApplicationWindow {
 
                             // -------- Audit Sub-view 2: Reversible Cleanup & Restore --------
                             Flickable {
+                                id: cleanupFlick
                                 contentWidth: width
                                 contentHeight: cleanCol.implicitHeight + 24
                                 clip: true
                                 ScrollBar.vertical: ScrollBar {}
+                                UiWheelScroll { targetFlickable: cleanupFlick }
 
                                 ColumnLayout {
                                     id: cleanCol
@@ -3944,12 +4070,14 @@ ApplicationWindow {
                                         }
 
                                         ListView {
+                                            id: memoryListView
                                             Layout.fillWidth: true
                                             Layout.fillHeight: true
                                             clip: true
                                             spacing: 3
                                             model: memoryView.memoryList
                                             ScrollBar.vertical: ScrollBar {}
+                                            UiWheelScroll { targetFlickable: memoryListView }
 
                                             delegate: Rectangle {
                                                 required property var modelData
@@ -4024,12 +4152,14 @@ ApplicationWindow {
                                 Rectangle { Layout.fillHeight: true; Layout.preferredWidth: 1; color: win.borderColor; opacity: 0.35 }
 
                                 Flickable {
+                                    id: memoryDetailFlick
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     contentWidth: width
                                     contentHeight: memDetailCol.implicitHeight + 20
                                     clip: true
                                     ScrollBar.vertical: ScrollBar {}
+                                    UiWheelScroll { targetFlickable: memoryDetailFlick }
 
                                     ColumnLayout {
                                         id: memDetailCol
@@ -4157,10 +4287,12 @@ ApplicationWindow {
 
                             // -------- Memory Sub-view 1: Toggles & Storage --------
                             Flickable {
+                                id: memoryTogglesFlick
                                 contentWidth: width
                                 contentHeight: toggleCol.implicitHeight + 24
                                 clip: true
                                 ScrollBar.vertical: ScrollBar {}
+                                UiWheelScroll { targetFlickable: memoryTogglesFlick }
 
                                 ColumnLayout {
                                     id: toggleCol
@@ -4235,10 +4367,12 @@ ApplicationWindow {
 
                             // -------- Memory Sub-view 2: Reversible Purge --------
                             Flickable {
+                                id: memoryPurgeFlick
                                 contentWidth: width
                                 contentHeight: memPurgeCol.implicitHeight + 24
                                 clip: true
                                 ScrollBar.vertical: ScrollBar {}
+                                UiWheelScroll { targetFlickable: memoryPurgeFlick }
 
                                 ColumnLayout {
                                     id: memPurgeCol
