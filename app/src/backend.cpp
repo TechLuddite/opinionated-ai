@@ -11270,10 +11270,17 @@ QString Backend::formatDisplayText(const QString &text) const {
     return out;
 }
 
-void Backend::runPlanCleanup(const QString &packId, bool includeOsStock) {
+void Backend::runPlanCleanup(const QString &packId, bool includeOsStock, const QString &mode) {
     const QString pid = packId.trimmed();
+    const QString cleanMode = mode.trimmed().isEmpty() ? QStringLiteral("displace") : mode.trimmed();
     if (!pid.isEmpty() && (!isValidPackId(pid) || pid == QLatin1String("installed-skills"))) {
         const QString err = QStringLiteral("Invalid cleanup pack filter '%1'").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    if (cleanMode != QLatin1String("displace") && cleanMode != QLatin1String("stub")) {
+        const QString err = QStringLiteral("Invalid cleanup mode '%1' (expected 'displace' or 'stub')").arg(mode);
         setAuditError(err);
         setNotice(err);
         return;
@@ -11283,25 +11290,38 @@ void Backend::runPlanCleanup(const QString &packId, bool includeOsStock) {
         args << QStringLiteral("--pack") << pid;
     if (includeOsStock)
         args << QStringLiteral("--include-os-stock");
+    if (cleanMode == QLatin1String("stub"))
+        args << QStringLiteral("--mode") << QStringLiteral("stub");
     args << QStringLiteral("--json");
     startAuditProcess(AuditOp::PlanCleanup, QStringLiteral("Plan skill cleanup"), args, true, pid);
 }
 
-void Backend::runApplyCleanup(const QString &packId, bool includeOsStock) {
+void Backend::runApplyCleanup(const QString &packId, bool includeOsStock, const QString &mode) {
     const QString pid = packId.trimmed();
+    const QString cleanMode = mode.trimmed().isEmpty() ? QStringLiteral("displace") : mode.trimmed();
     if (!pid.isEmpty() && (!isValidPackId(pid) || pid == QLatin1String("installed-skills"))) {
         const QString err = QStringLiteral("Invalid cleanup pack filter '%1'").arg(packId);
         setAuditError(err);
         setNotice(err);
         return;
     }
+    if (cleanMode != QLatin1String("displace") && cleanMode != QLatin1String("stub")) {
+        const QString err = QStringLiteral("Invalid cleanup mode '%1' (expected 'displace' or 'stub')").arg(mode);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
     const QString expectedScope = pid.isEmpty() ? QStringLiteral("*") : pid;
+    const QString planMode = m_cleanupPlan.value(QStringLiteral("mode")).toString().trimmed().isEmpty()
+        ? QStringLiteral("displace")
+        : m_cleanupPlan.value(QStringLiteral("mode")).toString().trimmed();
     const QString planSha = m_cleanupPlan.value(QStringLiteral("plan_sha256")).toString().trimmed().toLower();
     static const QRegularExpression shaRe(QStringLiteral("\\A[0-9a-f]{64}\\z"));
     const bool planMatches = !m_cleanupPlan.isEmpty()
         && !m_cleanupPlan.value(QStringLiteral("apply")).toBool()
         && m_cleanupPlan.value(QStringLiteral("pack_id")).toString() == expectedScope
         && m_cleanupPlan.value(QStringLiteral("include_os_stock")).toBool() == includeOsStock
+        && planMode == cleanMode
         && shaRe.match(planSha).hasMatch();
     if (!planMatches) {
         const QString err = QStringLiteral("Cleanup preview is missing, stale, or already applied for this scope; run Preview Cleanup first");
@@ -11314,6 +11334,8 @@ void Backend::runApplyCleanup(const QString &packId, bool includeOsStock) {
         args << QStringLiteral("--pack") << pid;
     if (includeOsStock)
         args << QStringLiteral("--include-os-stock");
+    if (cleanMode == QLatin1String("stub"))
+        args << QStringLiteral("--mode") << QStringLiteral("stub");
     args << QStringLiteral("--expected-plan-sha256") << planSha;
     args << QStringLiteral("--apply") << QStringLiteral("--json");
     startAuditProcess(AuditOp::ApplyCleanup, QStringLiteral("Apply skill cleanup"), args, true, pid);

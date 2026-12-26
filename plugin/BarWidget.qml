@@ -18,18 +18,21 @@ BarWidget {
   property int autoCheckMinutes: 0
   property int pendingAutoCheckMinutes: -1
   property var packs: []
+  property var skillDrift: ({})
   property string lastError: ""
   property var remoteCache: ({})
   property bool lastRunWasRemoteCheck: false
 
   readonly property string helperScript: decodeURIComponent(Qt.resolvedUrl("backend/status.py").toString().replace(/^file:\/\//, ""))
   readonly property var validPackIdRe: /^[a-z0-9][a-z0-9-]{0,127}$/
+  readonly property var validTabs: ["upstream", "local", "maintenance", "audit", "drift"]
   readonly property var healthRank: ({
     "healthy": 0,
-    "rebuild-needed": 1,
-    "update-available": 2,
-    "incomplete-install": 3,
-    "degraded": 4
+    "skills-drift": 1,
+    "rebuild-needed": 2,
+    "update-available": 3,
+    "incomplete-install": 4,
+    "degraded": 5
   })
 
   function close() { popupOpen = false }
@@ -40,6 +43,7 @@ BarWidget {
 
   function healthLabel(health) {
     if (health === "healthy") return strings.t("status.healthy")
+    if (health === "skills-drift") return strings.t("status.skillsDrift")
     if (health === "update-available") return strings.t("status.updateAvailable")
     if (health === "rebuild-needed") return strings.t("status.rebuildNeeded")
     if (health === "incomplete-install") return strings.t("status.incompleteInstall")
@@ -47,7 +51,7 @@ BarWidget {
   }
 
   function healthColor(health) {
-    if (health === "update-available" || health === "rebuild-needed") return Commons.Color.accent
+    if (health === "skills-drift" || health === "update-available" || health === "rebuild-needed") return Commons.Color.accent
     if (health === "incomplete-install" || health === "degraded") return Commons.Color.urgent
     return Commons.Color.popups.text
   }
@@ -92,6 +96,15 @@ BarWidget {
       cmd = ["opinionated", "--pack", String(packId)]
     }
     launchProc.command = cmd
+    launchProc.running = true
+    root.popupOpen = false
+  }
+
+  function launchTab(tabName) {
+    if (launchProc.running) return
+    var t = String(tabName || "")
+    if (root.validTabs.indexOf(t) === -1) return
+    launchProc.command = ["opinionated", "--tab", t]
     launchProc.running = true
     root.popupOpen = false
   }
@@ -200,6 +213,10 @@ BarWidget {
           merged.push(p)
         }
         root.remoteCache = nextCache
+        root.skillDrift = (data.skillDrift && typeof data.skillDrift === "object") ? data.skillDrift : ({})
+        if (Number(root.skillDrift.totalChanges || 0) > 0 && worst === "healthy") {
+          worst = "skills-drift"
+        }
         root.overallHealth = root.sanitizePlain(worst)
         root.packs = merged
       } catch (e) {
@@ -230,7 +247,7 @@ BarWidget {
     bar: root.bar
     text: "󰆼"
     active: root.overallHealth === "incomplete-install" || root.overallHealth === "degraded"
-    foreground: (root.overallHealth === "update-available" || root.overallHealth === "rebuild-needed")
+    foreground: (root.overallHealth === "skills-drift" || root.overallHealth === "update-available" || root.overallHealth === "rebuild-needed")
       ? Commons.Color.accent
       : ((root.overallHealth === "incomplete-install" || root.overallHealth === "degraded")
         ? Commons.Color.urgent
@@ -297,6 +314,53 @@ BarWidget {
         color: Commons.Color.urgent
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
+      }
+
+      // Clickable external skill drift banner
+      Rectangle {
+        visible: Number(root.skillDrift.totalChanges || 0) > 0
+        width: parent.width
+        height: driftBannerCol.implicitHeight + Style.space(10)
+        radius: Math.min(4, Style.cornerRadius)
+        color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14)
+        border.width: 1
+        border.color: Commons.Color.accent
+
+        Column {
+          id: driftBannerCol
+          anchors.fill: parent
+          anchors.margins: Style.space(5)
+          spacing: Style.space(2)
+
+          Text {
+            width: parent.width
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: strings.t("drift.banner").arg(Commons.I18n.formatNumber(Number(root.skillDrift.totalChanges || 0)))
+            color: Commons.Color.accent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Text {
+            visible: Number(root.skillDrift.overrideReviews || 0) > 0
+            width: parent.width
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: strings.t("drift.overrideReviews").arg(Commons.I18n.formatNumber(Number(root.skillDrift.overrideReviews || 0)))
+            color: Commons.Color.popups.text
+            opacity: 0.85
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.launchTab("drift")
+        }
       }
 
       // Scrollable per-pack status list

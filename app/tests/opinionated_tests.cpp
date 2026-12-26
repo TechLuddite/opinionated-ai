@@ -12053,6 +12053,78 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
             QVERIFY2(!b.upstreamHealthy(), qPrintable(badUrls.at(i)));
         }
     }
+
+    void cleanupStubModeAndDriftFields() {
+        IsolatedEnvGuard env(false);
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        QVERIFY(QDir().mkpath(env.xdgData() + "/opinionated"));
+        auto writeFile = [](const QString &path, const QByteArray &data) {
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                return false;
+            return f.write(data) == data.size();
+        };
+
+        const QString skillDir = env.home() + "/.agents/skills/stub-demo";
+        QVERIFY(QDir().mkpath(skillDir));
+        QVERIFY(writeFile(
+            skillDir + "/SKILL.md",
+            "---\nname: stub-demo\ndescription: Longer frontmatter description for stub savings verification.\n---\n\n# Stub Demo\n\nBody text.\n"));
+
+        Backend backend(regPath, nullptr, false);
+        backend.runInitUserPack("stub-pack", "Stub Pack", "Stub mode test pack");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+
+        backend.runImportSkill(skillDir, "stub-pack", "", false, false, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        backend.runImportSkill(skillDir, "stub-pack", "", false, true, false, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+
+        // Invalid mode rejected before spawning helper.
+        backend.runPlanCleanup("stub-pack", false, "invalid-mode");
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Invalid cleanup mode"));
+
+        // Preview in displace mode, then verify apply in stub mode refuses mismatch.
+        backend.runPlanCleanup("stub-pack", false, "displace");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.cleanupPlan().value("mode").toString(), QStringLiteral("displace"));
+        backend.runApplyCleanup("stub-pack", false, "stub");
+        QVERIFY(!backend.auditBusy());
+        QVERIFY(backend.auditError().contains("Cleanup preview"));
+
+        // Preview and apply in stub mode.
+        backend.runPlanCleanup("stub-pack", false, "stub");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QCOMPARE(backend.cleanupPlan().value("mode").toString(), QStringLiteral("stub"));
+        QCOMPARE(backend.cleanupPlan().value("displaceable").toList().size(), 1);
+        backend.runApplyCleanup("stub-pack", false, "stub");
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        const QString manifestPath = backend.lastCleanupManifest();
+        QVERIFY(!manifestPath.isEmpty());
+        QVERIFY(QFileInfo::exists(skillDir + "/.opinionated-stub.json"));
+        QVERIFY(QFileInfo::exists(skillDir + "/SKILL.md"));
+
+        // Edit original backup copy? No, verify diff-observed exposes source_drifts / reappeared_slots keys cleanly.
+        backend.runDiffObserved();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(backend.observedDiff().contains("source_drifts"));
+        QVERIFY(backend.observedDiff().contains("reappeared_slots"));
+
+        // Restore removes matching stub directory without force and restores original skill.
+        backend.runRestoreCleanup(manifestPath, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
+        QVERIFY2(backend.auditError().isEmpty(), qPrintable(backend.auditError()));
+        QVERIFY(!QFileInfo::exists(skillDir + "/.opinionated-stub.json"));
+        QVERIFY(QFileInfo::exists(skillDir + "/SKILL.md"));
+    }
 };
 
 QTEST_MAIN(OpinionatedTests)

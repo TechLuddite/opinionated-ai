@@ -38,10 +38,40 @@ GIT_COMMIT_META_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 SQLITE_TIMEOUT = 5.0
 HEALTH_RANK = {
     "healthy": 0,
-    "rebuild-needed": 1,
-    "update-available": 2,
-    "incomplete-install": 3,
-    "degraded": 4,
+    "skills-drift": 1,
+    "rebuild-needed": 2,
+    "update-available": 3,
+    "incomplete-install": 4,
+    "degraded": 5,
+}
+_STUB_MARKER_FILE = ".opinionated-stub.json"
+_IMPORTED_SOURCES_FILE = "imported-sources.json"
+_OBSERVED_PACK_ID = "installed-skills"
+_MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
+_MAX_STUB_MARKER_BYTES = 16384
+_MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
+_MAX_AUX_MANIFEST_BYTES = 4 * 1024 * 1024
+_DEFAULT_OS_STOCK_PREFIXES = ("/usr/share/omarchy",)
+_NON_SLUG_CHARS_RE = re.compile(r"[^a-z0-9-]+")
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+_TOOL_PREFIX_MAP = {
+    "shared-agents": "agents",
+    "claude-user": "claude",
+    "claude-plugins-synced": "claude-plugin",
+    "claude-skills-synced": "claude-synced",
+    "codex-user": "codex",
+    "codex-system": "codex-sys",
+    "gemini-user": "gemini",
+    "gemini-skills": "gemini",
+    "antigravity-builtin": "agy",
+    "pi-agent": "pi",
+    "opencode": "opencode",
+    "hermes": "hermes",
+    "hermes-profile": "hermes-profile",
+    "grok-user": "grok",
+    "grok-bundled": "grok-bundled",
+    "cursor": "cursor",
+    "copilot": "copilot",
 }
 
 
@@ -3211,6 +3241,487 @@ def _inspect_pack_inner(pack, pid, pname, check_upstream=False, all_packs=None, 
     }
 
 
+def _drift_slug_part(text):
+    lowered = str(text or "").lower().strip()
+    cleaned = _MULTI_DASH_RE.sub("-", _NON_SLUG_CHARS_RE.sub("-", lowered)).strip("-")
+    return cleaned or "skill"
+
+
+def _drift_read_json(path, max_bytes=_MAX_AUX_MANIFEST_BYTES):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+        return None
+    try:
+        data = json.loads(Path(path).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _drift_read_stub_marker(skill_dir):
+    data = _drift_read_json(Path(skill_dir) / _STUB_MARKER_FILE, max_bytes=_MAX_STUB_MARKER_BYTES)
+    if not data or data.get("schema_version") != 1:
+        return None
+    pid = str(data.get("pack_id") or "").strip()
+    slug = str(data.get("slug") or "").strip()
+    if not _is_valid_pack_id(pid) or not _is_valid_slug(slug):
+        return None
+    return data
+
+
+def _drift_default_skill_roots(home_dir):
+    roots = [
+        ("shared-agents", "user-actionable", home_dir / ".agents" / "skills", False),
+        ("claude-user", "user-actionable", home_dir / ".claude" / "skills", False),
+        ("codex-user", "user-actionable", home_dir / ".codex" / "skills", False),
+        ("gemini-user", "user-actionable", home_dir / ".gemini" / "config" / "skills", False),
+        ("gemini-skills", "user-actionable", home_dir / ".gemini" / "skills", False),
+        ("pi-agent", "user-actionable", home_dir / ".pi" / "agent" / "skills", False),
+        ("opencode", "user-actionable", home_dir / ".config" / "opencode" / "skills", False),
+        ("hermes", "user-actionable", home_dir / ".hermes" / "skills", False),
+        ("grok-user", "user-actionable", home_dir / ".grok" / "skills", False),
+        ("cursor", "user-actionable", home_dir / ".cursor" / "skills", False),
+        ("copilot", "user-actionable", home_dir / ".copilot" / "skills", False),
+        ("claude-plugins-synced", "plugin-managed", home_dir / ".claude" / "plugins" / "synced", True),
+        ("claude-skills-synced", "plugin-managed", home_dir / ".claude" / "skills" / "synced", True),
+        ("codex-system", "vendor-builtin", home_dir / ".codex" / "skills" / ".system", True),
+        ("antigravity-builtin", "vendor-builtin", home_dir / ".gemini" / "antigravity-cli" / "builtin" / "skills", True),
+        ("grok-bundled", "vendor-builtin", home_dir / ".grok" / "bundled" / "skills", True),
+    ]
+    hermes_profiles = home_dir / ".hermes" / "profiles"
+    try:
+        if hermes_profiles.is_dir() and not hermes_profiles.is_symlink():
+            for prof in sorted(hermes_profiles.iterdir()):
+                if prof.name.startswith(".") or prof.is_symlink() or not prof.is_dir():
+                    continue
+                roots.append((f"hermes-profile-{_drift_slug_part(prof.name)}", "user-actionable", prof / "skills", False))
+    except OSError:
+        pass
+    return roots
+
+
+def _drift_hash_md_tree(resolved_dir):
+    hashes = {}
+    try:
+        res_dir = Path(resolved_dir).resolve(strict=True)
+    except OSError:
+        return None
+    for cur_root, dirs, files in os.walk(res_dir, topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        kept = []
+        for d in sorted(dirs):
+            if d in {".git", "__pycache__", ".trash"}:
+                continue
+            cand = cur_path / d
+            try:
+                if cand.is_symlink() or not cand.resolve().is_relative_to(res_dir):
+                    continue
+            except OSError:
+                continue
+            kept.append(d)
+        dirs[:] = kept
+        for fn in sorted(files):
+            if not fn.endswith(".md"):
+                continue
+            fpath = cur_path / fn
+            try:
+                if fpath.is_symlink() or not fpath.is_file() or not fpath.resolve().is_relative_to(res_dir):
+                    continue
+                st = fpath.stat()
+                if st.st_size > _MAX_SKILL_FILE_BYTES:
+                    continue
+                raw = fpath.read_bytes()
+                raw.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            rel = fpath.relative_to(res_dir).as_posix()
+            hashes[rel] = hashlib.sha256(raw).hexdigest()
+    return hashes if "SKILL.md" in hashes else None
+
+
+def _drift_assign_slugs(candidates, prev_slug_by_canon):
+    assigned = {}
+    used = set()
+    for item in candidates:
+        ck = item["canonical_key"]
+        prev = prev_slug_by_canon.get(ck)
+        if prev and prev not in used and _is_valid_slug(prev):
+            assigned[ck] = prev
+            used.add(prev)
+    base_counts = {}
+    for item in candidates:
+        prefix = _TOOL_PREFIX_MAP.get(item["primary_tool"], _drift_slug_part(item["primary_tool"]))
+        base = f"{prefix}--{_drift_slug_part(item['name'])}"
+        base_counts[base] = base_counts.get(base, 0) + 1
+    for item in candidates:
+        ck = item["canonical_key"]
+        if ck in assigned:
+            continue
+        prefix = _TOOL_PREFIX_MAP.get(item["primary_tool"], _drift_slug_part(item["primary_tool"]))
+        base = f"{prefix}--{_drift_slug_part(item['name'])}"
+        if base_counts[base] == 1 and base not in used and _is_valid_slug(base):
+            assigned[ck] = base
+            used.add(base)
+            continue
+        if f"{prefix}--{item['name']}" == base and base not in used and _is_valid_slug(base):
+            assigned[ck] = base
+            used.add(base)
+            continue
+        suffix = hashlib.sha256(ck.encode("utf-8")).hexdigest()[:6]
+        cand = f"{base}-{suffix}"
+        while cand in used:
+            suffix = hashlib.sha256((ck + cand).encode("utf-8")).hexdigest()[:6]
+            cand = f"{base}-{suffix}"
+        assigned[ck] = cand
+        used.add(cand)
+    return assigned
+
+
+def _drift_active_override_slugs(local_db):
+    p = Path(local_db)
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return []
+    if not stat.S_ISREG(st.st_mode):
+        return []
+    try:
+        conn = sqlite3.connect(sqlite_ro_uri(p), uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT source_slug FROM local_entries WHERE active = 1 AND kind = 'override'"
+            ).fetchall()
+            return [str(r[0] or "").strip() for r in rows if r and r[0]]
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return []
+
+
+def _drift_has_matching_override(slug, override_sources):
+    p_slash = f"skill:{slug}/"
+    p_hash = f"skill:{slug}#"
+    exact = f"skill:{slug}"
+    return any(s == slug or s == exact or s.startswith(p_slash) or s.startswith(p_hash) for s in override_sources)
+
+
+def _resolve_drift_data_root():
+    env_droot = os.environ.get("OPINIONATED_DATA_ROOT", "").strip()
+    if env_droot and _is_valid_fs_str(env_droot):
+        cand = Path(os.path.abspath(os.path.expanduser(env_droot)))
+        if _validate_dir_ancestry(cand):
+            return cand
+        return None
+    return registry_db_path().parent
+
+
+def inspect_skill_drift(all_packs=None):
+    empty = {
+        "hasSnapshot": False,
+        "added": 0,
+        "removed": 0,
+        "modified": 0,
+        "sourceDrifts": 0,
+        "reappeared": 0,
+        "overrideReviews": 0,
+        "totalChanges": 0,
+    }
+    try:
+        droot = _resolve_drift_data_root()
+        if droot is None:
+            return empty
+        packs_dir = droot / "packs"
+        obs_dir = packs_dir / _OBSERVED_PACK_ID
+        snap_path = obs_dir / "snapshot-manifest.json"
+        has_snap_file = False
+        try:
+            st = os.lstat(snap_path)
+            has_snap_file = stat.S_ISREG(st.st_mode)
+        except OSError:
+            has_snap_file = False
+
+        src_files = []
+        try:
+            if packs_dir.is_dir() and not packs_dir.is_symlink():
+                for pdir in sorted(packs_dir.iterdir()):
+                    if pdir.name == _OBSERVED_PACK_ID or not pdir.is_dir() or pdir.is_symlink():
+                        continue
+                    sf = pdir / _IMPORTED_SOURCES_FILE
+                    try:
+                        if stat.S_ISREG(os.lstat(sf).st_mode):
+                            src_files.append((pdir, sf))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+        displaced_root = droot / "displaced"
+        batch_manifests = []
+        try:
+            if displaced_root.is_dir() and not displaced_root.is_symlink():
+                for bdir in sorted(displaced_root.iterdir(), key=lambda p: p.name):
+                    if not bdir.is_dir() or bdir.is_symlink():
+                        continue
+                    mf = bdir / "manifest.json"
+                    try:
+                        if stat.S_ISREG(os.lstat(mf).st_mode):
+                            batch_manifests.append(mf)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+        if not has_snap_file and not src_files and not batch_manifests:
+            return empty
+
+        pack_roots = []
+        registered_ids = set()
+        for p in (all_packs or []):
+            pid = str(p.get("id") or "").strip()
+            if pid:
+                registered_ids.add(pid)
+            proot = str(p.get("pack_root") or "").strip()
+            if proot:
+                try:
+                    resolved_pr = Path(proot).resolve()
+                except OSError:
+                    resolved_pr = Path(os.path.abspath(proot))
+                pack_roots.append((pid, resolved_pr))
+
+        added = 0
+        removed = 0
+        modified = 0
+        override_reviews = 0
+        has_snapshot = False
+
+        if has_snap_file:
+            snap = _drift_read_json(snap_path, max_bytes=_MAX_SNAPSHOT_MANIFEST_BYTES)
+            if snap and isinstance(snap.get("skills"), list):
+                prev_skills = {}
+                prev_canon = {}
+                for entry in snap["skills"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    sl = entry.get("slug")
+                    ck = entry.get("canonical_key")
+                    if sl:
+                        prev_skills[str(sl)] = entry
+                    if sl and ck:
+                        prev_canon[str(ck)] = str(sl)
+                if prev_skills:
+                    has_snapshot = True
+                    home = Path.home()
+                    roots = _drift_default_skill_roots(home)
+                    vp_roots = []
+                    for _t, th, rp, _rec in roots:
+                        if th in ("vendor-builtin", "plugin-managed"):
+                            try:
+                                vp_roots.append((th, rp.resolve(strict=True) if rp.exists() else rp))
+                            except OSError:
+                                vp_roots.append((th, rp))
+                    os_prefixes = []
+                    for pref in _DEFAULT_OS_STOCK_PREFIXES:
+                        pp = Path(os.path.abspath(pref))
+                        try:
+                            os_prefixes.append(pp.resolve(strict=True) if pp.exists() else pp)
+                        except OSError:
+                            os_prefixes.append(pp)
+
+                    by_canon = {}
+                    for tool, tier_hint, rpath, recursive in roots:
+                        try:
+                            if not rpath.is_dir():
+                                continue
+                            entries = []
+                            if not recursive:
+                                for child in sorted(rpath.iterdir()):
+                                    if child.name == ".trash" or child.name.startswith("."):
+                                        continue
+                                    is_sym = child.is_symlink()
+                                    if is_sym or (child.is_dir() and ((child / "SKILL.md").is_file() or (child / "SKILL.md").is_symlink())):
+                                        entries.append((child, is_sym))
+                            else:
+                                for cur_root, dirs, files in os.walk(rpath, topdown=True, followlinks=False):
+                                    cur_p = Path(cur_root)
+                                    dirs[:] = sorted(
+                                        d for d in dirs
+                                        if not d.startswith(".") and d not in {".git", "__pycache__", ".trash"}
+                                    )
+                                    for d in list(dirs):
+                                        cand = cur_p / d
+                                        if cand.is_symlink():
+                                            entries.append((cand, True))
+                                            dirs.remove(d)
+                                    if cur_p != rpath and "SKILL.md" in files:
+                                        entries.append((cur_p, False))
+                                        dirs[:] = []
+                        except OSError:
+                            continue
+
+                        for entry_p, is_sym in entries:
+                            try:
+                                resolved = entry_p.resolve(strict=True)
+                            except OSError:
+                                continue
+                            smd = resolved / "SKILL.md"
+                            if not resolved.is_dir() or smd.is_symlink() or not smd.is_file():
+                                continue
+                            tier = tier_hint
+                            if not is_sym:
+                                sm = _drift_read_stub_marker(resolved)
+                                if sm is not None and sm["pack_id"] in registered_ids:
+                                    continue
+                            is_managed = False
+                            for _pid, pr_path in pack_roots:
+                                if resolved == pr_path or resolved.is_relative_to(pr_path):
+                                    is_managed = True
+                                    break
+                            if is_managed:
+                                continue
+                            is_os = False
+                            for pref_p in os_prefixes:
+                                if resolved == pref_p or resolved.is_relative_to(pref_p):
+                                    tier = "os-stock"
+                                    is_os = True
+                                    break
+                            if not is_os:
+                                for vth, vrp in vp_roots:
+                                    if resolved == vrp or resolved.is_relative_to(vrp):
+                                        tier = vth
+                                        break
+                            ck = f"{tier}:{resolved}"
+                            if ck not in by_canon:
+                                by_canon[ck] = {
+                                    "canonical_key": ck,
+                                    "name": entry_p.name,
+                                    "tier": tier,
+                                    "primary_tool": tool,
+                                    "resolved_dir": str(resolved),
+                                }
+
+                    candidates = sorted(
+                        by_canon.values(),
+                        key=lambda s: (s["tier"], s["primary_tool"], s["name"], s["resolved_dir"]),
+                    )
+                    slug_map = _drift_assign_slugs(candidates, prev_canon)
+                    live_by_slug = {}
+                    for item in candidates:
+                        hashes = _drift_hash_md_tree(item["resolved_dir"])
+                        if hashes is None:
+                            continue
+                        sl = slug_map[item["canonical_key"]]
+                        live_by_slug[sl] = {
+                            "file_hashes": hashes,
+                            "skill_md_sha256": hashes["SKILL.md"],
+                        }
+
+                    ov_sources = _drift_active_override_slugs(obs_dir / "local" / "local.db")
+                    added = len(set(live_by_slug) - set(prev_skills))
+                    removed_slugs = set(prev_skills) - set(live_by_slug)
+                    removed = len(removed_slugs)
+                    override_reviews += sum(1 for sl in removed_slugs if _drift_has_matching_override(sl, ov_sources))
+                    for sl in (set(live_by_slug) & set(prev_skills)):
+                        old = prev_skills[sl]
+                        cur = live_by_slug[sl]
+                        if (
+                            (old.get("file_hashes") or {}) != cur["file_hashes"]
+                            or old.get("skill_md_sha256") != cur["skill_md_sha256"]
+                        ):
+                            modified += 1
+                            if _drift_has_matching_override(sl, ov_sources):
+                                override_reviews += 1
+
+        latest_displaced = {}
+        for mf in batch_manifests:
+            mdata = _drift_read_json(mf, max_bytes=_MAX_AUX_MANIFEST_BYTES)
+            if not mdata or mdata.get("status") != "committed" or mdata.get("restored_at"):
+                continue
+            recs = mdata.get("records")
+            if not isinstance(recs, list):
+                continue
+            for rec in recs:
+                if not isinstance(rec, dict):
+                    continue
+                ep = str(rec.get("entry_path") or "").strip()
+                pid = str(rec.get("imported_pack_id") or "").strip()
+                slug = str(rec.get("imported_slug") or "").strip()
+                kind = str(rec.get("kind") or "")
+                if ep and os.path.isabs(ep) and pid and slug:
+                    latest_displaced[ep] = (pid, slug, kind)
+        displaced_dirs = {
+            (ep, pid, slug)
+            for ep, (pid, slug, kind) in latest_displaced.items()
+            if kind == "directory"
+        }
+
+        source_drifts = 0
+        for pdir, sf in src_files:
+            if pdir.name not in registered_ids:
+                continue
+            sdata = _drift_read_json(sf, max_bytes=_MAX_SNAPSHOT_MANIFEST_BYTES)
+            if not sdata or not isinstance(sdata.get("skills"), dict):
+                continue
+            for _slug, rec in sdata["skills"].items():
+                if not isinstance(rec, dict):
+                    continue
+                raw_res = str(rec.get("resolved_dir") or "").strip()
+                if not raw_res or not os.path.isabs(raw_res):
+                    continue
+                if (raw_res, pdir.name, _slug) in displaced_dirs:
+                    continue
+                res_p = Path(raw_res)
+                old_hashes = rec.get("file_hashes") if isinstance(rec.get("file_hashes"), dict) else {}
+                try:
+                    if not res_p.is_dir() or res_p.is_symlink() or not (res_p / "SKILL.md").is_file() or (res_p / "SKILL.md").is_symlink():
+                        source_drifts += 1
+                        continue
+                except OSError:
+                    source_drifts += 1
+                    continue
+                sm = _drift_read_stub_marker(res_p)
+                if sm is not None and sm.get("pack_id") == pdir.name and sm.get("slug") == _slug:
+                    continue
+                cur_hashes = _drift_hash_md_tree(res_p)
+                if cur_hashes is None or cur_hashes != old_hashes:
+                    source_drifts += 1
+
+        reappeared = 0
+        for ep, (pid, slug, _kind) in latest_displaced.items():
+            if pid not in registered_ids:
+                continue
+            if not (packs_dir / pid / "source" / "skills" / slug / "SKILL.md").is_file():
+                continue
+            entry_p = Path(ep)
+            try:
+                st = os.lstat(entry_p)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                reappeared += 1
+            elif stat.S_ISDIR(st.st_mode):
+                if _drift_read_stub_marker(entry_p) is None:
+                    smd = entry_p / "SKILL.md"
+                    if smd.is_file() and not smd.is_symlink():
+                        reappeared += 1
+
+        total = added + removed + modified + source_drifts + reappeared
+        return {
+            "hasSnapshot": has_snapshot,
+            "added": added,
+            "removed": removed,
+            "modified": modified,
+            "sourceDrifts": source_drifts,
+            "reappeared": reappeared,
+            "overrideReviews": override_reviews,
+            "totalChanges": total,
+        }
+    except (OSError, ValueError, sqlite3.Error, RecursionError):
+        return empty
+
+
 def collect_all(check_upstream=False):
     warnings = []
     raw_packs, reg_error = load_registered_packs(warnings_out=warnings)
@@ -3222,6 +3733,7 @@ def collect_all(check_upstream=False):
             "error": reg_error,
             "warnings": warnings,
             "packs": [_degraded_pack("invalid:registry", "Registry", reg_error, launchable=False)],
+            "skillDrift": inspect_skill_drift(all_packs=[]),
         }
     discovered_upstreams = _collect_discoverable_upstreams()
     results = [
@@ -3230,15 +3742,19 @@ def collect_all(check_upstream=False):
         )
         for p in raw_packs
     ]
+    skill_drift = inspect_skill_drift(all_packs=raw_packs)
     overall = "healthy"
     for r in results:
         if HEALTH_RANK.get(r["health"], 0) > HEALTH_RANK.get(overall, 0):
             overall = r["health"]
+    if skill_drift.get("totalChanges", 0) > 0 and HEALTH_RANK["skills-drift"] > HEALTH_RANK.get(overall, 0):
+        overall = "skills-drift"
     out = {
         "overallHealth": overall,
         "checkedAt": utc_now(),
         "autoCheckMinutes": read_auto_check_minutes(),
         "packs": results,
+        "skillDrift": skill_drift,
     }
     if warnings:
         out["warnings"] = warnings

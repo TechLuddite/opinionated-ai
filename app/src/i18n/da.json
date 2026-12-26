@@ -18,6 +18,7 @@
   "Active FM: ~%1 tok (%2 B)": "Aktiv FM: ~%1 tok (%2 B)",
   "Add Note": "Tilføj note",
   "Add: %1 · Mod: %2 · Rem: %3 · Same: %4": "Tilf.: %1 · Ændr.: %2 · Fjern.: %3 · Ens: %4",
+  "Add: %1 · Mod: %2 · Rem: %3 · Src: %4 · Back: %5": "Tilf.: %1 · Ændr.: %2 · Fjern.: %3 · Kilde: %4 · Gend.: %5",
   "All": "Alle",
   "All status": "Alle statusser",
   "All user packs": "Alle brugerpakker",
@@ -143,6 +144,10 @@
   "Restore": "Gendan",
   "Restore Last Batch": "Gendan seneste batch",
   "Restore last cleanup batch?": "Gendan seneste oprydningsbatch?",
+  "Re-import to Pack": "Genimportér til pakke",
+  "Replace skills with thin stubs?": "Erstat skills med tynde stubs?",
+  "Replace with thin stubs": "Erstat med tynde stubs",
+  "Matching imported skills will be backed up with a restore manifest and replaced by minimal real-directory SKILL.md stubs.": "Matchende importerede skills sikkerhedskopieres med et gendannelsesmanifest og erstattes med minimale SKILL.md-stubmapper.",
   "Review Drift": "Gennemgå afvigelser",
   "Review Override: %1": "Gennemgå overskrivelse: %1",
   "Run a check or rebuild action to see output here.": "Kør et tjek eller genbyg for at se output her.",
@@ -195,5 +200,8 @@
   "added": "tilføjet",
   "linked": "linket",
   "modified": "ændret",
-  "removed": "fjernet"
+  "reappeared": "genopstået",
+  "removed": "fjernet",
+  "source modified": "kilde ændret",
+  "source removed": "kilde fjernet"
 }

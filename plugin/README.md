@@ -15,8 +15,8 @@ omarchy bar put io.github.techluddite.opinionated --section right
 
 ## Behavior
 
-- **Bar icon:** Material Design database glyph tinted by worst health across all registered packs (neutral when healthy, accent when an upstream update or rebuild is pending, urgent if an install or hash check fails).
-- **Left click:** opens the status popup listing every registered pack with corpus count, active local count, installed versus expected router count, short upstream SHA and update state string when checked, opt-in auto-check interval (`Off`, `30m`, `6h`, `24h`, stored in SQLite `plugin-prefs.db`, disabled by default), manual **Check updates**, and direct launch into `Opinionated AI` (`opinionated`) or `opinionated --pack "$PACK_ID"`.
+- **Bar icon:** Material Design database glyph tinted by worst health across all registered packs and local skill drift (neutral when healthy, accent when an upstream update, rebuild, or external skill drift is pending, urgent if an install or hash check fails).
+- **Left click:** opens the status popup listing every registered pack with corpus count, active local count, installed versus expected router count, short upstream SHA and update state string when checked, a clickable external skill-drift banner when observed skills, imported sources, or displaced slots changed (opening `opinionated --tab drift`), opt-in auto-check interval (`Off`, `30m`, `6h`, `24h`, stored in SQLite `plugin-prefs.db`, disabled by default), manual **Check updates**, and direct launch into `Opinionated AI` (`opinionated`) or `opinionated --pack "$PACK_ID"`.
 - **Right click:** refreshes local status immediately.
 
 ## Disable or Remove

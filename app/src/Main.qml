@@ -78,6 +78,7 @@ ApplicationWindow {
     property int selectedDriftFileIdx: 0
     property string auditCleanupPackId: ""
     property bool auditCleanupIncludeOsStock: false
+    property string auditCleanupMode: "displace"
     property string importSkillPath: ""
     property string importSkillTier: ""
     property string importSkillName: ""
@@ -88,11 +89,13 @@ ApplicationWindow {
     property string pendingAuditConfirmBody: ""
     property string pendingCleanupPackId: ""
     property bool pendingCleanupIncludeOsStock: false
+    property string pendingCleanupMode: "displace"
 
     readonly property bool cleanupPlanMatches: backend.cleanupPlan.pack_id !== undefined
         && !backend.cleanupPlan.apply
         && backend.cleanupPlan.pack_id === (win.auditCleanupPackId === "" ? "*" : win.auditCleanupPackId)
         && !!backend.cleanupPlan.include_os_stock === win.auditCleanupIncludeOsStock
+        && (backend.cleanupPlan.mode || "displace") === win.auditCleanupMode
 
     onModeChanged: {
         if (win.mode === 3 && backend.auditReport.summary === undefined && !backend.auditBusy && !backend.busy)
@@ -635,9 +638,19 @@ ApplicationWindow {
         var add = diff.added || []
         for (var k = 0; k < add.length; ++k)
             out.push(Object.assign({}, add[k], { "changeKind": "added" }))
+        var sdr = diff.source_drifts || []
+        for (var s = 0; s < sdr.length; ++s) {
+            var sd = sdr[s]
+            out.push(Object.assign({}, sd, {
+                "changeKind": sd.status === "removed" ? "source-removed" : "source-modified"
+            }))
+        }
+        var reap = diff.reappeared_slots || []
+        for (var r = 0; r < reap.length; ++r)
+            out.push(Object.assign({}, reap[r], { "changeKind": "reappeared" }))
         out.sort(function(a, b) {
-            var ar = a.override_review_needed ? 0 : 1
-            var br = b.override_review_needed ? 0 : 1
+            var ar = a.override_review_needed ? 0 : (a.changeKind === "reappeared" ? 1 : 2)
+            var br = b.override_review_needed ? 0 : (b.changeKind === "reappeared" ? 1 : 2)
             if (ar !== br)
                 return ar - br
             return String(a.slug || "").localeCompare(String(b.slug || ""))
@@ -653,6 +666,46 @@ ApplicationWindow {
         win.importSkillName = sk.name || ""
         win.importIncludeOsStock = (sk.tier === "os-stock")
         win.importAllowScoutFindings = false
+        importSlugField.text = ""
+        backend.clearImportPreview()
+        importSkillDialog.open()
+    }
+
+    function openImportDialogForDriftItem(item) {
+        if (!item)
+            return
+        var sp = item.resolved_dir || item.source_path || ""
+        var stier = item.source_tier || item.tier || "user-actionable"
+        if (!sp) {
+            var skills = (backend.auditReport && backend.auditReport.skills) || []
+            for (var i = 0; i < skills.length; ++i) {
+                var sk = skills[i]
+                if ((sk.name || "") === (item.name || "") && (sk.tier || "") === (item.tier || "")) {
+                    if (sk.locations && sk.locations.length > 0)
+                        sp = sk.locations[0].entry_path || sk.resolved_dir || ""
+                    else
+                        sp = sk.resolved_dir || ""
+                    break
+                }
+            }
+        }
+        if (!sp)
+            return
+        win.importSkillPath = sp
+        win.importSkillTier = stier
+        win.importSkillName = item.name || item.slug || ""
+        win.importIncludeOsStock = (stier === "os-stock")
+        win.importAllowScoutFindings = false
+        importSlugField.text = item.slug || ""
+        if (item.pack_id) {
+            var ulist = backend.userEditablePacks || []
+            for (var j = 0; j < ulist.length; ++j) {
+                if (ulist[j].id === item.pack_id) {
+                    importTargetPackCombo.currentIndex = j
+                    break
+                }
+            }
+        }
         backend.clearImportPreview()
         importSkillDialog.open()
     }
@@ -671,6 +724,12 @@ ApplicationWindow {
             return qsTr("removed")
         if (kind === "added")
             return qsTr("added")
+        if (kind === "source-modified")
+            return qsTr("source modified")
+        if (kind === "source-removed")
+            return qsTr("source removed")
+        if (kind === "reappeared")
+            return qsTr("reappeared")
         return kind || ""
     }
 
@@ -680,7 +739,7 @@ ApplicationWindow {
         if (act === "sync-observed")
             backend.runSyncObserved()
         else if (act === "apply-cleanup")
-            backend.runApplyCleanup(win.pendingCleanupPackId, win.pendingCleanupIncludeOsStock)
+            backend.runApplyCleanup(win.pendingCleanupPackId, win.pendingCleanupIncludeOsStock, win.pendingCleanupMode)
         else if (act === "restore-cleanup" && backend.lastCleanupManifest !== "")
             backend.runRestoreCleanup(backend.lastCleanupManifest, false)
     }
@@ -689,11 +748,20 @@ ApplicationWindow {
         if (applyMode && win.cleanupPlanMatches) {
             win.pendingCleanupPackId = win.auditCleanupPackId
             win.pendingCleanupIncludeOsStock = win.auditCleanupIncludeOsStock
-            win.askAuditConfirm(
-                "apply-cleanup",
-                qsTr("Apply reversible cleanup?"),
-                qsTr("Matching imported standalone skills will be moved into the displaced backup directory with a restore manifest.")
-            )
+            win.pendingCleanupMode = win.auditCleanupMode
+            if (win.auditCleanupMode === "stub") {
+                win.askAuditConfirm(
+                    "apply-cleanup",
+                    qsTr("Replace skills with thin stubs?"),
+                    qsTr("Matching imported skills will be backed up with a restore manifest and replaced by minimal real-directory SKILL.md stubs.")
+                )
+            } else {
+                win.askAuditConfirm(
+                    "apply-cleanup",
+                    qsTr("Apply reversible cleanup?"),
+                    qsTr("Matching imported standalone skills will be moved into the displaced backup directory with a restore manifest.")
+                )
+            }
         }
     }
 
@@ -3186,11 +3254,18 @@ ApplicationWindow {
                                             color: win.mutedColor
                                             text: backend.observedDiff.checked_at === undefined
                                                 ? qsTr("Click Check Drift to compare live harness skills against the observed snapshot.")
-                                                : qsTr("Add: %1 · Mod: %2 · Rem: %3 · Same: %4")
-                                                    .arg((backend.observedDiff.added || []).length)
-                                                    .arg((backend.observedDiff.modified || []).length)
-                                                    .arg((backend.observedDiff.removed || []).length)
-                                                    .arg(backend.observedDiff.unchanged_count || 0)
+                                                : (((backend.observedDiff.source_drifts || []).length > 0 || (backend.observedDiff.reappeared_slots || []).length > 0)
+                                                    ? qsTr("Add: %1 · Mod: %2 · Rem: %3 · Src: %4 · Back: %5")
+                                                        .arg((backend.observedDiff.added || []).length)
+                                                        .arg((backend.observedDiff.modified || []).length)
+                                                        .arg((backend.observedDiff.removed || []).length)
+                                                        .arg((backend.observedDiff.source_drifts || []).length)
+                                                        .arg((backend.observedDiff.reappeared_slots || []).length)
+                                                    : qsTr("Add: %1 · Mod: %2 · Rem: %3 · Same: %4")
+                                                        .arg((backend.observedDiff.added || []).length)
+                                                        .arg((backend.observedDiff.modified || []).length)
+                                                        .arg((backend.observedDiff.removed || []).length)
+                                                        .arg(backend.observedDiff.unchanged_count || 0))
                                         }
 
                                         ListView {
@@ -3286,6 +3361,37 @@ ApplicationWindow {
                                             color: theme.foreground
                                             elide: Text.ElideRight
                                             text: auditView.selectedDriftItem ? (auditView.selectedDriftItem.slug || "") : ""
+                                        }
+                                        UiBtn {
+                                            objectName: "driftReimportBtn"
+                                            compact: true
+                                            accentFill: auditView.selectedDriftItem !== null && auditView.selectedDriftItem.changeKind === "source-modified"
+                                            visible: auditView.selectedDriftItem !== null
+                                                && backend.userEditablePacks.length > 0
+                                                && (auditView.selectedDriftItem.changeKind === "source-modified"
+                                                    || ((auditView.selectedDriftItem.changeKind === "modified" || auditView.selectedDriftItem.changeKind === "added")
+                                                        && (auditView.selectedDriftItem.tier === "user-actionable" || auditView.selectedDriftItem.tier === "os-stock")))
+                                            enabled: !backend.auditBusy && !backend.busy
+                                            text: qsTr("Re-import to Pack")
+                                            onClicked: win.openImportDialogForDriftItem(auditView.selectedDriftItem)
+                                        }
+                                        UiBtn {
+                                            objectName: "driftCleanupBtn"
+                                            compact: true
+                                            accentFill: true
+                                            visible: auditView.selectedDriftItem !== null
+                                                && auditView.selectedDriftItem.changeKind === "reappeared"
+                                            enabled: !backend.auditBusy && !backend.busy
+                                            text: qsTr("Preview Cleanup")
+                                            onClicked: {
+                                                var dr = auditView.selectedDriftItem
+                                                win.auditCleanupPackId = dr.pack_id || ""
+                                                win.auditCleanupIncludeOsStock = (dr.tier === "os-stock")
+                                                win.auditCleanupMode = dr.replacement_kind === "stub" ? "stub" : "displace"
+                                                backend.clearCleanupPlan()
+                                                win.auditSubTab = 2
+                                                backend.runPlanCleanup(win.auditCleanupPackId, win.auditCleanupIncludeOsStock, win.auditCleanupMode)
+                                            }
                                         }
                                         UiBtn {
                                             compact: true
@@ -3397,6 +3503,7 @@ ApplicationWindow {
                                         spacing: 8
 
                                         UiCombo {
+                                            id: cleanupPackCombo
                                             objectName: "cleanupPackCombo"
                                             Layout.preferredWidth: 220
                                             model: {
@@ -3423,12 +3530,21 @@ ApplicationWindow {
                                                 backend.clearCleanupPlan()
                                             }
                                         }
+                                        CheckBox {
+                                            objectName: "cleanupStubModeCheck"
+                                            text: qsTr("Replace with thin stubs")
+                                            checked: win.auditCleanupMode === "stub"
+                                            onToggled: {
+                                                win.auditCleanupMode = checked ? "stub" : "displace"
+                                                backend.clearCleanupPlan()
+                                            }
+                                        }
                                         UiBtn {
                                             objectName: "planCleanupBtn"
                                             compact: true
                                             enabled: !backend.auditBusy && !backend.busy
                                             text: qsTr("Preview Cleanup")
-                                            onClicked: backend.runPlanCleanup(win.auditCleanupPackId, win.auditCleanupIncludeOsStock)
+                                            onClicked: backend.runPlanCleanup(win.auditCleanupPackId, win.auditCleanupIncludeOsStock, win.auditCleanupMode)
                                         }
                                         UiBtn {
                                             objectName: "applyCleanupBtn"

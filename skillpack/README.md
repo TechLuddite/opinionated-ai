@@ -79,8 +79,11 @@ python3 -m skillpack.audit audit --json
 python3 -m skillpack.audit sync-observed
 python3 -m skillpack.audit sync-observed --apply
 
-# Diff live installed skills against snapshot-manifest.json
+# Diff live installed skills against snapshot-manifest.json, imported sources, and displaced slots
 python3 -m skillpack.audit diff-observed --json --context 3
+
+# Print compact skill drift counts across observed mirror, imported sources, and displaced slots
+python3 -m skillpack.audit drift-summary --json
 
 # Initialize a user-owned custom pack in registry.db
 python3 -m skillpack.audit pack-init my-pack --name "My Custom Pack" --description "Custom notes"
@@ -93,6 +96,9 @@ python3 -m skillpack.audit import-skill ~/.agents/skills/example-skill --pack my
 python3 -m skillpack.audit cleanup --pack my-pack --json
 python3 -m skillpack.audit cleanup --pack my-pack --apply --expected-plan-sha256 "$PLAN_SHA256" --json
 python3 -m skillpack.audit restore "$MANIFEST_PATH"
+
+# Replace imported skills with minimal 1:1 thin real-directory SKILL.md stubs (reversible via restore)
+python3 -m skillpack.audit cleanup --pack my-pack --mode stub --json
 ```
 
 Additional `skillpack.audit` CLI options:
@@ -101,5 +107,6 @@ Additional `skillpack.audit` CLI options:
 - `diff-observed`: `--context <lines>` (unified diff context lines, default `3`).
 - `pack-init`: `--name <label>`, `--description <text>`.
 - `import-skill`: `--slug <slug>`, `--include-os-stock` (allow importing OS stock symlinks and direct directories), `--scout-bin <path>`, `--skip-scout`, `--allow-scout-findings`, `--expected-source-sha256 <sha256>` (checked on `--apply`), `--apply`.
-- `cleanup`: `--pack <id>`, `--include-os-stock` (allow displacement of matching OS stock symlinks and direct directories), `--expected-plan-sha256 <sha256>` (checked on `--apply`), `--apply`. For `user-actionable` and `os-stock` entries, symlinks are unlinked when their target Markdown tree matches an imported pack skill, while direct directories with extra non-Markdown files or scanner warnings are excluded.
-- `restore`: `--force` (overwrite existing destination paths), `--json`.
+- `cleanup`: `--pack <id>`, `--include-os-stock` (allow displacement of matching OS stock symlinks and direct directories), `--mode {displace,stub}` (`displace` by default; `stub` backs up the original entry and writes a minimal real-directory `SKILL.md` with `.opinionated-stub.json` recognized as `managed-opinionated`), `--expected-plan-sha256 <sha256>` (checked on `--apply` and bound to `--mode`), `--apply`. For `user-actionable` and `os-stock` entries, symlinks are unlinked when their target Markdown tree matches an imported pack skill, while direct directories with extra non-Markdown files or scanner warnings are excluded.
+- `restore`: `--force` (overwrite existing destination paths; matching `.opinionated-stub.json` directories restore cleanly without `--force`), `--json`. Stamps `restored_at` on the manifest after completion.
+- `drift-summary`: emits compact counts (`added_count`, `modified_count`, `removed_count`, `source_drift_count`, `reappeared_count`, `override_review_needed_count`, `total_drift_count`) across `snapshot-manifest.json`, each user pack's `imported-sources.json`, and un-restored cleanup manifests.
