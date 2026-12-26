@@ -6536,6 +6536,7 @@ bool Backend::selectPack(const QString &packId) {
                 m_upstreamSection = QStringLiteral("corpus");
 
             loadUpstreamCategories();
+            loadUpstreamSkillSources();
             emit activePackChanged();
             emit upstreamFilterChanged();
             emit localFilterChanged();
@@ -6630,6 +6631,7 @@ void Backend::clearActivePackState() {
     m_hasSkills = false;
     m_hasAssets = false;
     m_upstreamCategories.clear();
+    m_upstreamSkillSources.clear();
     m_upstreamItems.clear();
     m_upstreamTotalCount = 0;
     m_selectedUpstreamId.clear();
@@ -7865,6 +7867,60 @@ void Backend::loadUpstreamCategories() {
     }
 }
 
+void Backend::loadUpstreamSkillSources() {
+    m_upstreamSkillSources.clear();
+    if (!m_upstreamOpen || !m_upstreamHealthy || !m_hasSkills)
+        return;
+
+    QSqlDatabase up = QSqlDatabase::database(m_upConnName);
+    QSqlQuery q(up);
+    QMap<QString, QPair<int, int>> prefixCounts;  // prefix -> (skillCount, docCount)
+    int unprefixedSkills = 0;
+    int unprefixedDocs = 0;
+    int totalSkills = 0;
+    int totalDocs = 0;
+    if (q.exec("SELECT skill_name, count(*) FROM skill_docs GROUP BY skill_name ORDER BY skill_name ASC")) {
+        while (q.next()) {
+            const QString sk = q.value(0).toString();
+            const int dcnt = q.value(1).toInt();
+            ++totalSkills;
+            totalDocs += dcnt;
+            const int sep = sk.indexOf(QLatin1String("--"));
+            if (sep > 0) {
+                const QString src = sk.left(sep);
+                auto &pair = prefixCounts[src];
+                pair.first += 1;
+                pair.second += dcnt;
+            } else {
+                ++unprefixedSkills;
+                unprefixedDocs += dcnt;
+            }
+        }
+    }
+    m_upstreamSkillSources << QVariantMap{
+        {"key", ""},
+        {"label", QStringLiteral("All sources (%1)").arg(totalSkills)},
+        {"count", totalSkills},
+        {"docCount", totalDocs},
+    };
+    for (auto it = prefixCounts.constBegin(); it != prefixCounts.constEnd(); ++it) {
+        m_upstreamSkillSources << QVariantMap{
+            {"key", it.key()},
+            {"label", QStringLiteral("%1 (%2)").arg(it.key()).arg(it.value().first)},
+            {"count", it.value().first},
+            {"docCount", it.value().second},
+        };
+    }
+    if (!prefixCounts.isEmpty() && unprefixedSkills > 0) {
+        m_upstreamSkillSources << QVariantMap{
+            {"key", QStringLiteral("__none__")},
+            {"label", QStringLiteral("Other (%1)").arg(unprefixedSkills)},
+            {"count", unprefixedSkills},
+            {"docCount", unprefixedDocs},
+        };
+    }
+}
+
 void Backend::setUpstreamSection(const QString &section) {
     if (m_upstreamSection == section)
         return;
@@ -7894,6 +7950,22 @@ void Backend::setUpstreamStatusFilter(const QString &status) {
     if (m_upstreamStatusFilter == status)
         return;
     m_upstreamStatusFilter = status;
+    emit upstreamFilterChanged();
+    reloadUpstreamList();
+}
+
+void Backend::setUpstreamSkillSource(const QString &source) {
+    if (m_upstreamSkillSource == source)
+        return;
+    m_upstreamSkillSource = source;
+    emit upstreamFilterChanged();
+    reloadUpstreamList();
+}
+
+void Backend::setUpstreamSkillDocFilter(const QString &docFilter) {
+    if (m_upstreamSkillDocFilter == docFilter)
+        return;
+    m_upstreamSkillDocFilter = docFilter;
     emit upstreamFilterChanged();
     reloadUpstreamList();
 }
@@ -8014,36 +8086,88 @@ void Backend::reloadUpstreamList() {
             m_upstreamTotalCount = totalQ.value(0).toInt();
     } else if (m_upstreamSection == "skills" && m_hasSkills) {
         const QString searchLow = m_upstreamSearch.trimmed().toLower();
+        QSet<QString> ftsDocKeys;
+        if (!searchLow.isEmpty()) {
+            const QString ftsAnd = buildFtsExpr(m_upstreamSearch, true);
+            const QString ftsOr = buildFtsExpr(m_upstreamSearch, false);
+            auto runSkillFts = [&](const QString &expr) {
+                if (expr.isEmpty())
+                    return;
+                QSqlQuery fq(up);
+                if (!fq.prepare(QStringLiteral(
+                        "SELECT DISTINCT skill_name, filename FROM skill_sections_fts WHERE skill_sections_fts MATCH ? LIMIT 400"))) {
+                    return;
+                }
+                fq.addBindValue(expr);
+                if (!fq.exec())
+                    return;
+                while (fq.next())
+                    ftsDocKeys.insert(fq.value(0).toString() + QLatin1Char('/') + fq.value(1).toString());
+            };
+            runSkillFts(ftsAnd);
+            if (ftsDocKeys.isEmpty() && ftsOr != ftsAnd)
+                runSkillFts(ftsOr);
+        }
+
+        QVariantList metaHits;
+        QVariantList bodyHits;
+        int totalDocs = 0;
         if (q.exec("SELECT d.skill_name, d.filename, length(d.body), s.description "
                    "FROM skill_docs d JOIN skills s ON s.name = d.skill_name "
                    "ORDER BY d.skill_name ASC, CASE WHEN d.filename='SKILL.md' THEN 0 ELSE 1 END, d.filename ASC")) {
             while (q.next()) {
+                ++totalDocs;
                 const QString sk = q.value(0).toString();
                 const QString fn = q.value(1).toString();
                 const int len = q.value(2).toInt();
                 const QString desc = q.value(3).toString();
                 const QString fullId = QStringLiteral("skill:%1/%2").arg(sk, fn);
-                if (!searchLow.isEmpty()
-                    && !sk.toLower().contains(searchLow)
-                    && !fn.toLower().contains(searchLow)
-                    && !desc.toLower().contains(searchLow)) {
-                    continue;
+                const int sep = sk.indexOf(QLatin1String("--"));
+                const QString src = sep > 0 ? sk.left(sep) : QString();
+                if (!m_upstreamSkillSource.isEmpty()) {
+                    if (m_upstreamSkillSource == QLatin1String("__none__")) {
+                        if (sep > 0)
+                            continue;
+                    } else if (!sk.startsWith(m_upstreamSkillSource + QLatin1String("--"))) {
+                        continue;
+                    }
                 }
-                m_upstreamItems << QVariantMap{
+                const bool isLinked = linkedSlugs.contains(fullId) || linkedSlugs.contains(QStringLiteral("skill:") + sk);
+                if (m_upstreamSkillDocFilter == QLatin1String("skill_md") && fn != QLatin1String("SKILL.md"))
+                    continue;
+                if (m_upstreamSkillDocFilter == QLatin1String("linked") && !isLinked)
+                    continue;
+
+                const bool metaMatch = searchLow.isEmpty()
+                    || sk.toLower().contains(searchLow)
+                    || fn.toLower().contains(searchLow)
+                    || desc.toLower().contains(searchLow);
+                const bool bodyMatch = !searchLow.isEmpty() && ftsDocKeys.contains(sk + QLatin1Char('/') + fn);
+                if (!metaMatch && !bodyMatch)
+                    continue;
+
+                const QString kb = QString::number(len / 1024.0, 'f', 1);
+                const QVariantMap rowItem{
                     {"id", fullId},
                     {"slug", fullId},
                     {"title", QStringLiteral("%1 / %2").arg(sk, fn)},
-                    {"subtitle", QStringLiteral("%1 KB").arg(QString::number(len / 1024.0, 'f', 1))},
+                    {"subtitle", src.isEmpty() ? QStringLiteral("%1 KB").arg(kb) : QStringLiteral("%1 · %2 KB").arg(src, kb)},
+                    {"source", src},
                     {"severity", ""},
                     {"auditStatus", "ok"},
                     {"hasDanger", false},
                     {"checkedAgainst", ""},
-                    {"hasLocalLink", linkedSlugs.contains(fullId)},
+                    {"hasLocalLink", isLinked},
                     {"kind", "skill"},
                 };
+                if (metaMatch)
+                    metaHits << rowItem;
+                else
+                    bodyHits << rowItem;
             }
         }
-        m_upstreamTotalCount = m_upstreamItems.size();
+        m_upstreamItems = metaHits + bodyHits;
+        m_upstreamTotalCount = totalDocs;
     } else if (m_upstreamSection == "assets" && m_hasAssets) {
         const QString searchLow = m_upstreamSearch.trimmed().toLower();
         if (q.exec("SELECT name, skill_name, filename, mode, size, sha256 FROM assets ORDER BY name ASC")) {
@@ -8144,6 +8268,8 @@ bool Backend::openUpstreamBySlug(const QString &slug) {
         }
         m_upstreamSection = QStringLiteral("skills");
         m_upstreamSearch.clear();
+        m_upstreamSkillSource.clear();
+        m_upstreamSkillDocFilter.clear();
         m_selectedUpstreamId = QStringLiteral("skill:%1/%2").arg(sk, chosenFn);
         emit upstreamFilterChanged();
         reloadUpstreamList();
@@ -9656,7 +9782,9 @@ QHash<QString, QString> Backend::readActiveUpstreamMeta() const {
 
 void Backend::syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSkills, bool prevHasAssets,
                                            const QVariantList &prevCategories, bool forceNotify) {
+    const QVariantList prevSkillSources = m_upstreamSkillSources;
     loadUpstreamCategories();
+    loadUpstreamSkillSources();
     bool filterChanged = false;
     auto sectionAvailable = [&](const QString &sec) {
         if (sec == QLatin1String("corpus"))
@@ -9693,10 +9821,24 @@ void Backend::syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSki
             filterChanged = true;
         }
     }
+    if (!m_upstreamSkillSource.isEmpty()) {
+        bool srcValid = false;
+        for (const QVariant &sv : m_upstreamSkillSources) {
+            if (sv.toMap().value(QStringLiteral("key")).toString() == m_upstreamSkillSource) {
+                srcValid = true;
+                break;
+            }
+        }
+        if (!srcValid) {
+            m_upstreamSkillSource.clear();
+            filterChanged = true;
+        }
+    }
     if (filterChanged)
         emit upstreamFilterChanged();
     if (forceNotify || m_hasProblems != prevHasProblems || m_hasSkills != prevHasSkills
-        || m_hasAssets != prevHasAssets || m_upstreamCategories != prevCategories) {
+        || m_hasAssets != prevHasAssets || m_upstreamCategories != prevCategories
+        || m_upstreamSkillSources != prevSkillSources) {
         emit activePackChanged();
     }
     reloadUpstreamList();
@@ -11641,6 +11783,8 @@ bool Backend::openObservedSkill(const QString &slugOrCanonicalKey) {
     if (key.isEmpty()) {
         setUpstreamSection(QStringLiteral("skills"));
         setUpstreamSearch(QString());
+        setUpstreamSkillSource(QString());
+        setUpstreamSkillDocFilter(QString());
         return true;
     }
     const QString resolved = resolveObservedSlugForKey(key);

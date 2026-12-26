@@ -32,7 +32,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString upstreamSearch READ upstreamSearch WRITE setUpstreamSearch NOTIFY upstreamFilterChanged)
     Q_PROPERTY(QString upstreamCategory READ upstreamCategory WRITE setUpstreamCategory NOTIFY upstreamFilterChanged)
     Q_PROPERTY(QString upstreamStatusFilter READ upstreamStatusFilter WRITE setUpstreamStatusFilter NOTIFY upstreamFilterChanged)
+    Q_PROPERTY(QString upstreamSkillSource READ upstreamSkillSource WRITE setUpstreamSkillSource NOTIFY upstreamFilterChanged)
+    Q_PROPERTY(QString upstreamSkillDocFilter READ upstreamSkillDocFilter WRITE setUpstreamSkillDocFilter NOTIFY upstreamFilterChanged)
     Q_PROPERTY(QVariantList upstreamCategories READ upstreamCategories NOTIFY activePackChanged)
+    Q_PROPERTY(QVariantList upstreamSkillSources READ upstreamSkillSources NOTIFY activePackChanged)
     Q_PROPERTY(QVariantList upstreamItems READ upstreamItems NOTIFY upstreamListChanged)
     Q_PROPERTY(int upstreamTotalCount READ upstreamTotalCount NOTIFY upstreamListChanged)
     Q_PROPERTY(QString selectedUpstreamId READ selectedUpstreamId NOTIFY selectedUpstreamChanged)
@@ -97,7 +100,12 @@ public:
     void setUpstreamCategory(const QString &category);
     QString upstreamStatusFilter() const { return m_upstreamStatusFilter; }
     void setUpstreamStatusFilter(const QString &status);
+    QString upstreamSkillSource() const { return m_upstreamSkillSource; }
+    void setUpstreamSkillSource(const QString &source);
+    QString upstreamSkillDocFilter() const { return m_upstreamSkillDocFilter; }
+    void setUpstreamSkillDocFilter(const QString &docFilter);
     QVariantList upstreamCategories() const { return m_upstreamCategories; }
+    QVariantList upstreamSkillSources() const { return m_upstreamSkillSources; }
     QVariantList upstreamItems() const { return m_upstreamItems; }
     int upstreamTotalCount() const { return m_upstreamTotalCount; }
     QString selectedUpstreamId() const { return m_selectedUpstreamId; }
@@ -311,6 +319,7 @@ private:
                               const QString &expectedUpdatedAt, const QString &expectedDigest,
                               const QString &entryId, bool requireConfirmedIdentity);
     void loadUpstreamCategories();
+    void loadUpstreamSkillSources();
     void reloadUpstreamList();
     void loadSelectedUpstreamDetail();
     void reloadLocalList();
@@ -402,7 +411,10 @@ private:
     QString m_upstreamSearch;
     QString m_upstreamCategory;
     QString m_upstreamStatusFilter;
+    QString m_upstreamSkillSource;
+    QString m_upstreamSkillDocFilter;
     QVariantList m_upstreamCategories;
+    QVariantList m_upstreamSkillSources;
     QVariantList m_upstreamItems;
     int m_upstreamTotalCount = 0;
     QString m_selectedUpstreamId;
