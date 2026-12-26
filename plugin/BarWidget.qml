@@ -267,12 +267,13 @@ BarWidget {
     }
   }
 
-  PopupCard {
+  KeyboardPanel {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
+    focusTarget: column
     contentWidth: popup.fittedContentWidth(Style.space(500))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
@@ -280,6 +281,8 @@ BarWidget {
       id: column
       width: parent.width
       spacing: Style.space(8)
+      focus: true
+      Keys.onEscapePressed: root.close()
 
       // Header row
       RowLayout {
