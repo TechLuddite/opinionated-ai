@@ -6522,6 +6522,9 @@ bool Backend::selectPack(const QString &packId) {
             m_activePackName = rec.name;
             m_upstreamCategory.clear();
             m_upstreamStatusFilter.clear();
+            m_upstreamSkillSource.clear();
+            m_upstreamSkillTier.clear();
+            m_upstreamSkillDocFilter.clear();
             m_upstreamSearch.clear();
             m_localSearch.clear();
             m_selectedUpstreamId.clear();
@@ -6532,6 +6535,7 @@ bool Backend::selectPack(const QString &packId) {
 
             loadUpstreamCategories();
             loadUpstreamSkillSources();
+            loadUpstreamSkillTiers();
             emit activePackChanged();
             emit upstreamFilterChanged();
             emit localFilterChanged();
@@ -6627,6 +6631,9 @@ void Backend::clearActivePackState() {
     m_hasAssets = false;
     m_upstreamCategories.clear();
     m_upstreamSkillSources.clear();
+    m_upstreamSkillTiers.clear();
+    m_upstreamSkillTierBySlug.clear();
+    m_upstreamSkillTier.clear();
     m_upstreamItems.clear();
     m_upstreamTotalCount = 0;
     m_selectedUpstreamId.clear();
@@ -7931,6 +7938,96 @@ void Backend::loadUpstreamSkillSources() {
     }
 }
 
+void Backend::loadUpstreamSkillTiers() {
+    m_upstreamSkillTiers.clear();
+    m_upstreamSkillTierBySlug.clear();
+    if (!m_upstreamOpen || !m_upstreamHealthy || !m_hasSkills)
+        return;
+
+    const QString manifestPath = QFileInfo(m_activePack.upstreamDb).dir().filePath(QStringLiteral("snapshot-manifest.json"));
+    const QFileInfo fi(manifestPath);
+    if (!fi.exists() || !fi.isFile() || fi.isSymLink() || fi.size() <= 0 || fi.size() > 16 * 1024 * 1024)
+        return;
+
+    QFile f(manifestPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.read(16 * 1024 * 1024 + 1));
+    if (!doc.isObject())
+        return;
+    const QJsonObject obj = doc.object();
+    if (obj.value(QStringLiteral("pack_id")).toString() != m_activePack.id)
+        return;
+
+    static const QSet<QString> kValidTiers = {
+        QStringLiteral("user-actionable"),
+        QStringLiteral("os-stock"),
+        QStringLiteral("plugin-managed"),
+        QStringLiteral("vendor-builtin"),
+        QStringLiteral("managed-opinionated"),
+    };
+    const QJsonArray skillsArr = obj.value(QStringLiteral("skills")).toArray();
+    for (const QJsonValue &val : skillsArr) {
+        if (!val.isObject())
+            continue;
+        const QJsonObject sObj = val.toObject();
+        const QString slug = sObj.value(QStringLiteral("slug")).toString();
+        const QString tier = sObj.value(QStringLiteral("tier")).toString();
+        if (!slug.isEmpty() && kValidTiers.contains(tier))
+            m_upstreamSkillTierBySlug.insert(slug, tier);
+    }
+    if (m_upstreamSkillTierBySlug.isEmpty())
+        return;
+
+    QSqlDatabase up = QSqlDatabase::database(m_upConnName);
+    QSqlQuery q(up);
+    QHash<QString, int> tierCounts;
+    int untieredCount = 0;
+    int totalSkills = 0;
+    if (q.exec("SELECT name FROM skills")) {
+        while (q.next()) {
+            ++totalSkills;
+            const QString tier = m_upstreamSkillTierBySlug.value(q.value(0).toString());
+            if (tier.isEmpty())
+                ++untieredCount;
+            else
+                tierCounts[tier] += 1;
+        }
+    }
+    if (tierCounts.isEmpty())
+        return;
+
+    m_upstreamSkillTiers << QVariantMap{
+        {"key", ""},
+        {"label", QStringLiteral("All tiers (%1)").arg(totalSkills)},
+        {"count", totalSkills},
+    };
+    static const QList<QPair<QString, QString>> kOrderedTiers = {
+        {QStringLiteral("user-actionable"), QStringLiteral("User (%1)")},
+        {QStringLiteral("os-stock"), QStringLiteral("OS Stock (%1)")},
+        {QStringLiteral("plugin-managed"), QStringLiteral("Plugin (%1)")},
+        {QStringLiteral("vendor-builtin"), QStringLiteral("Vendor (%1)")},
+        {QStringLiteral("managed-opinionated"), QStringLiteral("Managed (%1)")},
+    };
+    for (const auto &entry : kOrderedTiers) {
+        const int cnt = tierCounts.value(entry.first, 0);
+        if (cnt > 0) {
+            m_upstreamSkillTiers << QVariantMap{
+                {"key", entry.first},
+                {"label", entry.second.arg(cnt)},
+                {"count", cnt},
+            };
+        }
+    }
+    if (untieredCount > 0) {
+        m_upstreamSkillTiers << QVariantMap{
+            {"key", QStringLiteral("__none__")},
+            {"label", QStringLiteral("Untiered (%1)").arg(untieredCount)},
+            {"count", untieredCount},
+        };
+    }
+}
+
 void Backend::setUpstreamSection(const QString &section) {
     if (m_upstreamSection == section)
         return;
@@ -7968,6 +8065,14 @@ void Backend::setUpstreamSkillSource(const QString &source) {
     if (m_upstreamSkillSource == source)
         return;
     m_upstreamSkillSource = source;
+    emit upstreamFilterChanged();
+    reloadUpstreamList();
+}
+
+void Backend::setUpstreamSkillTier(const QString &tier) {
+    if (m_upstreamSkillTier == tier)
+        return;
+    m_upstreamSkillTier = tier;
     emit upstreamFilterChanged();
     reloadUpstreamList();
 }
@@ -8132,6 +8237,7 @@ void Backend::reloadUpstreamList() {
                 const int len = q.value(2).toInt();
                 const QString desc = q.value(3).toString();
                 const QString fullId = QStringLiteral("skill:%1/%2").arg(sk, fn);
+                const QString tier = m_upstreamSkillTierBySlug.value(sk);
                 const int sep = sk.indexOf(QLatin1String("--"));
                 const QString src = sep > 0 ? sk.left(sep) : QString();
                 if (!m_upstreamSkillSource.isEmpty()) {
@@ -8139,6 +8245,14 @@ void Backend::reloadUpstreamList() {
                         if (sep > 0)
                             continue;
                     } else if (!sk.startsWith(m_upstreamSkillSource + QLatin1String("--"))) {
+                        continue;
+                    }
+                }
+                if (!m_upstreamSkillTier.isEmpty()) {
+                    if (m_upstreamSkillTier == QLatin1String("__none__")) {
+                        if (!tier.isEmpty())
+                            continue;
+                    } else if (tier != m_upstreamSkillTier) {
                         continue;
                     }
                 }
@@ -8163,6 +8277,7 @@ void Backend::reloadUpstreamList() {
                     {"title", QStringLiteral("%1 / %2").arg(sk, fn)},
                     {"subtitle", src.isEmpty() ? QStringLiteral("%1 KB").arg(kb) : QStringLiteral("%1 · %2 KB").arg(src, kb)},
                     {"source", src},
+                    {"tier", tier},
                     {"severity", ""},
                     {"auditStatus", "ok"},
                     {"hasDanger", false},
@@ -8279,6 +8394,7 @@ bool Backend::openUpstreamBySlug(const QString &slug) {
         m_upstreamSection = QStringLiteral("skills");
         m_upstreamSearch.clear();
         m_upstreamSkillSource.clear();
+        m_upstreamSkillTier.clear();
         m_upstreamSkillDocFilter.clear();
         m_selectedUpstreamId = QStringLiteral("skill:%1/%2").arg(sk, chosenFn);
         emit upstreamFilterChanged();
@@ -8518,6 +8634,7 @@ void Backend::loadSelectedUpstreamDetail() {
                 {"slug", m_selectedUpstreamId},
                 {"title", QStringLiteral("%1 / %2").arg(sk, fn)},
                 {"category", sk},
+                {"tier", m_upstreamSkillTierBySlug.value(sk)},
                 {"description", q.value(3).toString()},
                 {"body", q.value(2).toString()},
                 {"linkedLocal", linkedLocalEntriesFor(m_selectedUpstreamId)},
@@ -9793,8 +9910,10 @@ QHash<QString, QString> Backend::readActiveUpstreamMeta() const {
 void Backend::syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSkills, bool prevHasAssets,
                                            const QVariantList &prevCategories, bool forceNotify) {
     const QVariantList prevSkillSources = m_upstreamSkillSources;
+    const QVariantList prevSkillTiers = m_upstreamSkillTiers;
     loadUpstreamCategories();
     loadUpstreamSkillSources();
+    loadUpstreamSkillTiers();
     bool filterChanged = false;
     auto sectionAvailable = [&](const QString &sec) {
         if (sec == QLatin1String("corpus"))
@@ -9838,11 +9957,25 @@ void Backend::syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSki
             filterChanged = true;
         }
     }
+    if (!m_upstreamSkillTier.isEmpty()) {
+        bool tierValid = false;
+        for (const QVariant &tv : m_upstreamSkillTiers) {
+            if (tv.toMap().value(QStringLiteral("key")).toString() == m_upstreamSkillTier) {
+                tierValid = true;
+                break;
+            }
+        }
+        if (!tierValid) {
+            m_upstreamSkillTier.clear();
+            filterChanged = true;
+        }
+    }
     if (filterChanged)
         emit upstreamFilterChanged();
     if (forceNotify || m_hasProblems != prevHasProblems || m_hasSkills != prevHasSkills
         || m_hasAssets != prevHasAssets || m_upstreamCategories != prevCategories
-        || m_upstreamSkillSources != prevSkillSources) {
+        || m_upstreamSkillSources != prevSkillSources
+        || m_upstreamSkillTiers != prevSkillTiers) {
         emit activePackChanged();
     }
     reloadUpstreamList();

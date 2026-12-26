@@ -1443,6 +1443,25 @@ ApplicationWindow {
                                     }
                                 }
 
+                                UiCombo {
+                                    objectName: "upstreamSkillTierCombo"
+                                    Layout.fillWidth: true
+                                    visible: backend.upstreamSection === "skills" && backend.hasSkills && backend.upstreamSkillTiers.length > 1
+                                    model: backend.upstreamSkillTiers
+                                    textRole: "label"
+                                    currentIndex: {
+                                        for (let i = 0; i < backend.upstreamSkillTiers.length; ++i) {
+                                            if (backend.upstreamSkillTiers[i].key === backend.upstreamSkillTier)
+                                                return i
+                                        }
+                                        return 0
+                                    }
+                                    onActivated: function(idx) {
+                                        if (idx >= 0 && idx < backend.upstreamSkillTiers.length)
+                                            backend.upstreamSkillTier = backend.upstreamSkillTiers[idx].key
+                                    }
+                                }
+
                                 Label {
                                     Layout.fillWidth: true
                                     textFormat: Text.PlainText
@@ -1487,7 +1506,9 @@ ApplicationWindow {
                                                     Layout.preferredWidth: 8
                                                     Layout.preferredHeight: 8
                                                     radius: 4
-                                                    color: win.auditDotColor(modelData)
+                                                    color: (modelData.kind === "skill" && modelData.tier)
+                                                        ? win.tierColor(modelData.tier)
+                                                        : win.auditDotColor(modelData)
                                                 }
 
                                                 ColumnLayout {
@@ -1513,6 +1534,31 @@ ApplicationWindow {
                                                         elide: Text.ElideRight
                                                         font.pixelSize: win.px(10)
                                                         color: win.mutedColor
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    visible: modelData.kind === "skill" && !!modelData.tier
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    implicitWidth: rowTierLbl.implicitWidth + 10
+                                                    implicitHeight: rowTierLbl.implicitHeight + 4
+                                                    radius: Math.min(4, theme.radius)
+                                                    color: Qt.rgba(win.tierColor(modelData.tier).r,
+                                                                   win.tierColor(modelData.tier).g,
+                                                                   win.tierColor(modelData.tier).b, 0.16)
+                                                    border.width: 1
+                                                    border.color: Qt.rgba(win.tierColor(modelData.tier).r,
+                                                                          win.tierColor(modelData.tier).g,
+                                                                          win.tierColor(modelData.tier).b, 0.45)
+
+                                                    Label {
+                                                        id: rowTierLbl
+                                                        anchors.centerIn: parent
+                                                        text: win.tierLabel(modelData.tier)
+                                                        textFormat: Text.PlainText
+                                                        font.pixelSize: win.px(9.5)
+                                                        font.weight: Font.Medium
+                                                        color: win.tierColor(modelData.tier)
                                                     }
                                                 }
                                             }
@@ -1581,6 +1627,32 @@ ApplicationWindow {
                                         elide: Text.ElideRight
                                         font.pixelSize: 12
                                         color: win.mutedColor
+                                    }
+
+                                    Rectangle {
+                                        objectName: "upstreamDetailTierBadge"
+                                        visible: backend.selectedUpstream.kind === "skill" && !!backend.selectedUpstream.tier
+                                        Layout.alignment: Qt.AlignVCenter
+                                        implicitWidth: detailTierLbl.implicitWidth + 12
+                                        implicitHeight: detailTierLbl.implicitHeight + 6
+                                        radius: Math.min(4, theme.radius)
+                                        color: Qt.rgba(win.tierColor(backend.selectedUpstream.tier).r,
+                                                       win.tierColor(backend.selectedUpstream.tier).g,
+                                                       win.tierColor(backend.selectedUpstream.tier).b, 0.16)
+                                        border.width: 1
+                                        border.color: Qt.rgba(win.tierColor(backend.selectedUpstream.tier).r,
+                                                              win.tierColor(backend.selectedUpstream.tier).g,
+                                                              win.tierColor(backend.selectedUpstream.tier).b, 0.45)
+
+                                        Label {
+                                            id: detailTierLbl
+                                            anchors.centerIn: parent
+                                            text: win.tierLabel(backend.selectedUpstream.tier)
+                                            textFormat: Text.PlainText
+                                            font.pixelSize: win.px(10)
+                                            font.weight: Font.Medium
+                                            color: win.tierColor(backend.selectedUpstream.tier)
+                                        }
                                     }
 
                                     UiBtn {
