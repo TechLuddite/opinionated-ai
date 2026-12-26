@@ -184,6 +184,8 @@ class PluginTests(unittest.TestCase):
         self.assertIn("Text.WrapAtWordBoundaryOrAnywhere", qml)
         self.assertIn("elide: Text.ElideRight", qml)
         self.assertIn("Flow", qml)
+        self.assertIn("KeyboardPanel", qml)
+        self.assertIn("Keys.onEscapePressed", qml)
 
         m = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(m["id"], "io.github.techluddite.opinionated")
