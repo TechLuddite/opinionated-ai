@@ -408,6 +408,8 @@ private slots:
 
         backend.selectPack("omarchy");
         QCOMPARE(backend.activePackId(), QString("omarchy"));
+        QCOMPARE(backend.upstreamSection(), QString("skills"));
+        backend.setUpstreamSection("corpus");
         QCOMPARE(backend.upstreamItems().size(), 1);
         QCOMPARE(backend.selectedUpstream().value("slug").toString(), QString("mkinitcpio-lvm-hook"));
 
@@ -441,6 +443,8 @@ private slots:
 
         backend.selectPack("scout");
         QCOMPARE(backend.activePackId(), QString("scout"));
+        QCOMPARE(backend.upstreamSection(), QString("skills"));
+        backend.setUpstreamSection("corpus");
         QCOMPARE(backend.selectedUpstream().value("slug").toString(), QString("scout-s7-sudo"));
         QCOMPARE(backend.localItems().size(), 0);
 
@@ -668,10 +672,12 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        // Upstream detail loads cleanly from SQLite.
+        // Upstream detail loads cleanly from SQLite (defaults to Skills, switches to Corpora).
         auto *detailTitle = item(window->contentItem(), "upstreamDetailTitle");
         QVERIFY(detailTitle);
-        QCOMPARE(detailTitle->property("text").toString(), QString("LVM hook ordering"));
+        QCOMPARE(detailTitle->property("text").toString(), QString("omarchy / SKILL.md"));
+        backend.setUpstreamSection("corpus");
+        QTRY_COMPARE(detailTitle->property("text").toString(), QString("LVM hook ordering"));
 
         // Highlighted tab button caption uses theme.accentForeground.
         auto *tabUp = item(window->contentItem(), "tabUpstream");
@@ -3559,6 +3565,7 @@ private slots:
 
             QVERIFY(b.addPack("r8uni", "R8Uni", "", uniUp, env.path() + "/l_r8uni/local.db", "", "", ""));
             b.selectPack("r8uni");
+            b.setUpstreamSection("corpus");
             QVERIFY(b.upstreamHealthy());
             QVERIFY(b.packStatus().value("upstreamSchemaOk").toBool());
 
@@ -5804,6 +5811,7 @@ private slots:
 
             Backend b(reg, nullptr, false);
             QVERIFY(b.addPack("p98", "Pack 98", "", up, loc, "", "", "", ""));
+            b.setUpstreamSection("corpus");
             QVERIFY(b.upstreamHealthy());
             QCOMPARE(b.packStatus().value("corpusCount").toInt(), 1);
             const QString oldSha = b.packStatus().value("upstreamSha256").toString();
@@ -12241,7 +12249,8 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
         Backend backend(regPath, nullptr, false);
         QVERIFY(backend.addPack("skill-filter-pack", "Skill Filter Pack", "", upPath, locPath, "", "", ""));
         QVERIFY(backend.selectPack("skill-filter-pack"));
-        backend.setUpstreamSection("skills");
+        // Full packs default to the Skills section without manually switching.
+        QCOMPARE(backend.upstreamSection(), QStringLiteral("skills"));
 
         // Total includes pre-seeded 'omarchy' doc + 5 added docs = 6.
         const int totalAll = backend.upstreamTotalCount();
@@ -12311,6 +12320,48 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
         QVERIFY(window != nullptr);
         QVERIFY(item(window->contentItem(), "upstreamSkillSourceCombo") != nullptr);
         QVERIFY(item(window->contentItem(), "upstreamSkillDocFilterCombo") != nullptr);
+
+        // Verify Upstream section button order (Skills, Assets, Corpora), labels, and default selection.
+        auto *skillsBtn = item(window->contentItem(), "upstreamSectionSkillsBtn");
+        auto *assetsBtn = item(window->contentItem(), "upstreamSectionAssetsBtn");
+        auto *corporaBtn = item(window->contentItem(), "upstreamSectionCorporaBtn");
+        QVERIFY(skillsBtn != nullptr);
+        QVERIFY(assetsBtn != nullptr);
+        QVERIFY(corporaBtn != nullptr);
+        QCOMPARE(skillsBtn->property("text").toString(), QStringLiteral("Skills"));
+        QCOMPARE(assetsBtn->property("text").toString(), QStringLiteral("Assets"));
+        QCOMPARE(corporaBtn->property("text").toString(), QStringLiteral("Corpora"));
+        QVERIFY(skillsBtn->property("accentFill").toBool());
+        QVERIFY(!assetsBtn->property("accentFill").toBool());
+        QVERIFY(!corporaBtn->property("accentFill").toBool());
+        QVERIFY(skillsBtn->x() < assetsBtn->x());
+        QVERIFY(assetsBtn->x() < corporaBtn->x());
+
+        // Verify a pack without skills and with a populated assets table defaults to 'assets'.
+        const QString assetsUp = env.path() + "/assets_default_up.db";
+        const QString assetsLoc = env.path() + "/assets_default_loc/local.db";
+        createSyntheticUpstreamDb(assetsUp, "assets-only", "Assets Default", "prob-a", "Problem A");
+        {
+            const QString cname = QStringLiteral("seed_assets_default");
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(assetsUp);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                QVERIFY(q.exec("DROP TABLE skill_sections_fts"));
+                QVERIFY(q.exec("DROP TABLE skill_sections"));
+                QVERIFY(q.exec("DROP TABLE skill_docs"));
+                QVERIFY(q.exec("DROP TABLE skills"));
+                QVERIFY(q.exec("UPDATE meta SET value = '0' WHERE key IN ('skill_count','doc_count')"));
+                QVERIFY(q.exec("INSERT INTO assets VALUES ('demo.sh', 'demo', 'demo.sh', 493, '092c79e8f80e559e404bcf660c48f3522b67aba9ff1484b0367e1a4ddef7431d', 4, X'6563686f')"));
+                QVERIFY(q.exec("UPDATE meta SET value = '1' WHERE key = 'asset_count'"));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+        }
+        QVERIFY(backend.addPack("assets-only", "Assets Default", "", assetsUp, assetsLoc, "", "", ""));
+        QVERIFY(backend.selectPack("assets-only"));
+        QCOMPARE(backend.upstreamSection(), QStringLiteral("assets"));
     }
 };
 

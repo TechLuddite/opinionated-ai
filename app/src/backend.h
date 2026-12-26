@@ -290,6 +290,7 @@ private:
                                             const QString &localDb, QString *errOut = nullptr) const;
     bool reopenUpstreamIfChanged();
     void populateUpstreamSections();
+    QString preferredUpstreamSection() const;
     void syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSkills, bool prevHasAssets,
                                       const QVariantList &prevCategories, bool forceNotify);
     bool verifyActiveUpstreamReady(QHash<QString, QString> *metaOut = nullptr, QString *errOut = nullptr,
@@ -397,6 +398,7 @@ private:
     bool m_hasProblems = false;
     bool m_hasSkills = false;
     bool m_hasAssets = false;
+    bool m_hasNonEmptyAssets = false;
     bool m_upstreamOpen = false;
     bool m_upstreamHealthy = false;
     bool m_localOpen = false;
@@ -407,7 +409,7 @@ private:
     QPair<qint64, qint64> m_upConnMtime{0, 0};
     QPair<quint64, quint64> m_localConnDevIno{0, 0};
 
-    QString m_upstreamSection = QStringLiteral("corpus");
+    QString m_upstreamSection = QStringLiteral("skills");
     QString m_upstreamSearch;
     QString m_upstreamCategory;
     QString m_upstreamStatusFilter;

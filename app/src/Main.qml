@@ -1211,21 +1211,13 @@ ApplicationWindow {
                                     onTextChanged: backend.upstreamSearch = text
                                 }
 
-                                // Source section buttons (Corpus / Skills / Assets)
+                                // Source section buttons (Skills / Assets / Corpora)
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 4
 
                                     UiBtn {
-                                        Layout.fillWidth: true
-                                        compact: true
-                                        visible: backend.hasProblems
-                                        text: qsTr("Corpus")
-                                        accentFill: backend.upstreamSection === "corpus"
-                                        subtle: backend.upstreamSection !== "corpus"
-                                        onClicked: backend.upstreamSection = "corpus"
-                                    }
-                                    UiBtn {
+                                        objectName: "upstreamSectionSkillsBtn"
                                         Layout.fillWidth: true
                                         compact: true
                                         visible: backend.hasSkills
@@ -1235,6 +1227,7 @@ ApplicationWindow {
                                         onClicked: backend.upstreamSection = "skills"
                                     }
                                     UiBtn {
+                                        objectName: "upstreamSectionAssetsBtn"
                                         Layout.fillWidth: true
                                         compact: true
                                         visible: backend.hasAssets
@@ -1242,6 +1235,16 @@ ApplicationWindow {
                                         accentFill: backend.upstreamSection === "assets"
                                         subtle: backend.upstreamSection !== "assets"
                                         onClicked: backend.upstreamSection = "assets"
+                                    }
+                                    UiBtn {
+                                        objectName: "upstreamSectionCorporaBtn"
+                                        Layout.fillWidth: true
+                                        compact: true
+                                        visible: backend.hasProblems
+                                        text: qsTr("Corpora")
+                                        accentFill: backend.upstreamSection === "corpus"
+                                        subtle: backend.upstreamSection !== "corpus"
+                                        onClicked: backend.upstreamSection = "corpus"
                                     }
                                 }
 

@@ -175,6 +175,12 @@ class PluginTests(unittest.TestCase):
         self.assertIn("Flickable", qml)
         self.assertIn("remoteCache", qml)
         self.assertNotIn(".slice(0, 20)", qml)
+        self.assertIn("import QtQuick.Layouts", qml)
+        self.assertIn("Style.space(440)", qml)
+        self.assertIn("RowLayout", qml)
+        self.assertIn("wrapMode: Text.Wrap", qml)
+        self.assertIn("elide: Text.ElideRight", qml)
+        self.assertIn("Flow", qml)
 
         m = json.loads(MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(m["id"], "io.github.techluddite.opinionated")
