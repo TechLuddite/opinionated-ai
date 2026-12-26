@@ -5,7 +5,7 @@
 ![Desktop: Qt 6 Quick](docs/badges/qt6-quick.svg)
 ![Storage: SQLite WAL + FTS5](docs/badges/sqlite-wal-fts5.svg)
 
-Opinionated AI manages dual-database agent knowledge packs (`upstream.db` plus `local.db`), four-tier installed skill audits across coding agents, read-only observed skill mirrors with drift detection, and reversible skill cleanup. Upstream troubleshooting corpora and skill documents stay immutable in `upstream.db`, while machine-specific overrides, environment notes, and device logs live separately in writable `local.db`.
+Opinionated AI manages dual-database agent knowledge packs (`upstream.db` plus `local.db`), four-tier installed skill audits across coding agents, read-only observed skill mirrors with drift alerts, reversible skill cleanup or stub replacement, and read-only agent memory audits. Upstream troubleshooting corpora and skill documents stay immutable in `upstream.db`, while machine-specific overrides, environment notes, and device logs live separately in writable `local.db`.
 
 ## Why Opinionated AI?
 
@@ -18,11 +18,15 @@ Opinionated AI separates storage into two SQLite FTS5 databases per pack:
 
 ## Desktop Application
 
-The C++17 and Qt 6 Quick desktop application ([app/README.md](app/README.md)) provides four views backed by SQLite search (FTS5 for corpus records, substring metadata matching for skills and assets), live Omarchy theme and Hyprland corner integration, Markdown and syntax-highlighted code rendering, and a multi-pack SQLite registry (`registry.db`).
+The C++17 and Qt 6 Quick desktop application ([app/README.md](app/README.md)) provides five views backed by SQLite search (FTS5 for corpus records and skill section bodies, substring metadata matching for assets), kinetic wheel and touchpad scrolling (`UiWheelScroll`), live Omarchy theme and Hyprland corner integration, Markdown and syntax-highlighted code rendering, and a multi-pack SQLite registry (`registry.db`).
 
 ### Upstream Browser & Markdown Rendering
 
-Inspect read-only corpus records, companion skills, and bundled assets with FTS5 corpus search, rendered Markdown tables, syntax-highlighted fenced blocks, and cross-linked local overrides.
+Inspect read-only skills (default view), bundled assets, and corpus records. Upstream Skills supports vendor/source prefix filtering, doc-scope filtering (`All docs`, `SKILL.md only`, `Linked local`), tier badges and tier filtering for observed packs with a `snapshot-manifest.json`, and FTS5 section-body search ranked after metadata matches.
+
+![Upstream Skills view with source, doc, and tier filters and observed tier badges](docs/screenshots/upstream-skills.png)
+
+Toggle between Rendered and Raw Markdown views with tables, syntax-highlighted fenced blocks, and cross-linked local overrides.
 
 ![Upstream browser with Markdown and syntax-highlighted code blocks](docs/screenshots/upstream-markdown.png)
 
@@ -40,9 +44,15 @@ Scan installed skill directories across user coding agents and estimate frontmat
 
 ### Observed Mirror & Drift Diff Review
 
-Index read-only snapshots of vendor built-ins, OS stock symlinks, plugins, and standalone skills into the headless `installed-skills` pack, attach SQLite overrides without mutating external trees, and review drift summaries for added or removed skills plus colorized unified diffs whenever modified Markdown skill files change on disk.
+Index read-only snapshots of vendor built-ins, OS stock symlinks, plugins, and standalone skills into the headless `installed-skills` pack, attach SQLite overrides without mutating external trees, and review drift summaries across observed mirrors, imported sources (`imported-sources.json`), and displaced slots (`--mode displace` or `--mode stub` with `.opinionated-stub.json`) plus colorized unified diffs whenever modified Markdown skill files change on disk.
 
 ![Observed skill drift diff viewer with override review alerts](docs/screenshots/observed-drift.png)
+
+### Agent Memory Audit & Reader
+
+Scan out-of-repo agent memory stores read-only (Markdown files and `mode=ro` SQLite databases across supported coding agents), decode project paths to flag orphaned memories, inspect allowlisted memory toggles and storage inventories, surface tiered sensitive-data lint counts without exposing raw secrets, promote entries into `local.db`, export redacted Markdown, and stage Markdown files for reversible purge and restore.
+
+![Agent memory audit and reader view showing orphaned project memory and lint summary](docs/screenshots/memory-audit.png)
 
 ## Skill Classification Tiers
 
@@ -67,8 +77,8 @@ Index read-only snapshots of vendor built-ins, OS stock symlinks, plugins, and s
 - **Dual-DB Runtime (`skillpack/engine.py`, `skillpack/build_upstream.py`, `skillpack/render_pack.py`)**: Builds staged, atomically published read-only `upstream.db` SQLite databases with FTS5 virtual tables alongside writable WAL-mode `local.db` databases serialized via `flock` advisory file locks (`local.lock`). See [skillpack/README.md](skillpack/README.md).
 - **Skill Audit & Observed Mirror (`skillpack/audit.py`)**: Classifies installed skills into four tiers, builds the headless `installed-skills` observed mirror, detects drift against `snapshot-manifest.json`, imported sources, and displaced slots, scaffolds custom packs, and performs reversible displacement or thin-stub cleanup and restore.
 - **Agent Memory Audit & Reader (`skillpack/memory_audit.py`)**: Scans out-of-repo agent memory stores read-only (Markdown and `mode=ro` SQLite), decodes project paths, flags orphaned memories, audits allowlisted memory toggles, runs tiered sensitive-data lint without emitting raw secrets, performs reversible Markdown purge/restore, promotes entries to `local.db`, and exports redacted Markdown.
-- **Desktop App (`app/`)**: C++17 and Qt 6 Quick interface using `python3 -I` for `skillpack/audit.py` operations, path and symlink validation, English and Danish translations (`en.json`, `da.json`), and keyboard navigation (`1`/`2`/`3`/`4`, `/`, `Ctrl+K`, `Ctrl+N`, `Ctrl+S`). See [app/README.md](app/README.md).
-- **Omarchy Shell Plugin (`plugin/`)**: Companion QML bar widget (`io.github.techluddite.opinionated`) tracking registered pack health and upstream update status from `registry.db`. See [plugin/README.md](plugin/README.md).
+- **Desktop App (`app/`)**: C++17 and Qt 6 Quick interface using `python3 -I` for `skillpack/audit.py` and `skillpack/memory_audit.py` operations, path and symlink validation, kinetic wheel and touchpad scrolling (`UiWheelScroll`), English and Danish translations (`en.json`, `da.json`), and keyboard navigation (`1`/`2`/`3`/`4`/`5`, `/`, `Ctrl+K`, `Ctrl+N`, `Ctrl+S`). See [app/README.md](app/README.md).
+- **Omarchy Shell Plugin (`plugin/`)**: Companion QML bar widget (`io.github.techluddite.opinionated`) using `KeyboardPanel` for outside-click and `Escape` dismissal, tracking registered pack health, external skill drift banners, and upstream update status from `registry.db`. See [plugin/README.md](plugin/README.md).
 - **Schemas (`schema/`)**: JSON Schemas for `skill-pack.schema.json` and `corpus-record.schema.json`.
 
 ```text
@@ -80,8 +90,8 @@ opinionated-ai/
 │   └── screenshots/    # Synthetic offscreen UI screenshots
 ├── plugin/             # Omarchy shell bar widget
 ├── schema/             # JSON Schemas for packs and corpus records
-├── skillpack/          # Stdlib Python CLI, builder, renderer, and skill auditor
-└── tests/              # Python unittest suite (runtime, plugin, and skill audit)
+├── skillpack/          # Stdlib Python CLI, builder, renderer, skill auditor, and memory auditor
+└── tests/              # Python unittest suite (runtime, plugin, skill audit, and memory audit)
 ```
 
 ## Quickstart
@@ -105,9 +115,10 @@ Launch directly on a specific pack or tab:
 opinionated --pack "my-pack" --tab upstream
 opinionated --tab audit
 opinionated --tab drift
+opinionated --tab memory
 ```
 
-### Audit Installed Skills and Observed Mirror from CLI
+### Audit Installed Skills, Drift, and Agent Memories from CLI
 
 ```bash
 # 1. Estimate frontmatter and total tokens across installed agent skill roots
@@ -117,18 +128,25 @@ python3 -m skillpack.audit audit --json
 python3 -m skillpack.audit sync-observed
 python3 -m skillpack.audit sync-observed --apply
 
-# 3. Diff live installed Markdown snapshots against snapshot-manifest.json
+# 3. Diff live installed Markdown snapshots and print compact drift counts
 python3 -m skillpack.audit diff-observed --json
+python3 -m skillpack.audit drift-summary --json
 
 # 4. Initialize a custom user pack, preview importing a skill (read source_sha256 from JSON), and apply
 python3 -m skillpack.audit pack-init my-tools --name "My Tools"
 python3 -m skillpack.audit import-skill ~/.agents/skills/example-skill --pack my-tools --json
 python3 -m skillpack.audit import-skill ~/.agents/skills/example-skill --pack my-tools --apply --expected-source-sha256 "$SOURCE_SHA256"
 
-# 5. Preview cleanup (read plan_sha256), apply with --json (returns manifest_path), then restore if needed
-python3 -m skillpack.audit cleanup --pack my-tools --json
+# 5. Preview cleanup (displace or stub mode; read plan_sha256), apply with --json, then restore if needed
+python3 -m skillpack.audit cleanup --pack my-tools --mode displace --json
+python3 -m skillpack.audit cleanup --pack my-tools --mode stub --json
 python3 -m skillpack.audit cleanup --pack my-tools --apply --expected-plan-sha256 "$PLAN_SHA256" --json
 python3 -m skillpack.audit restore "$MANIFEST_PATH"
+
+# 6. Audit out-of-repo agent memories read-only, preview purge, and export redacted Markdown
+python3 -m skillpack.memory_audit audit --json
+python3 -m skillpack.memory_audit purge --json
+python3 -m skillpack.memory_audit export --json
 ```
 
 ### Create a Custom Pack (`pack.json` + `render_pack.py`)
@@ -151,8 +169,9 @@ See [skillpack/README.md](skillpack/README.md) for the full `pack.json` schema f
 
 - **Fail-closed `registry.db` validation**: Both `skillpack` and the C++ backend inspect `registry.db` tables, indexes, primary keys, and column schemas before enabling WAL or executing writes, rejecting unexpected SQLite objects. Registry reads in the Python engine and pack loading in the desktop backend reject relative stored `upstream_db` or `local_db` paths, and registry reads, loads, and registration reject aliased database files across `upstream.db`, `local.db`, and `registry.db`.
 - **Symlink and traversal defenses**: Critical file and directory operations open handles with `O_NOFOLLOW` and `O_DIRECTORY`, reject hardlinked asset inputs, verify script ownership and permissions before execution, and validate relative asset and backup paths against traversal.
-- **Isolated Python for audit calls**: The desktop backend removes seven `PYTHON*` override environment variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`, `PYTHONOPTIMIZE`) and invokes `skillpack/audit.py` using `python3 -I` (whose `-I` flag ignores `PYTHON*` environment variables and user site-packages). Registered pack maintenance CLIs execute directly via `#!/usr/bin/env python3` after ownership, permission, and symlink checks.
-- **Dry-run defaults and optional CLI digest pins**: `sync-observed`, `import-skill`, and `cleanup` default to read-only dry-run previews unless `--apply` is passed (`pack-init` and `restore` execute directly). The desktop app automatically enforces preview `source_sha256` and `plan_sha256` digests, and the CLI enforces `--expected-source-sha256` and `--expected-plan-sha256` during `--apply` when supplied. `import-skill` runs Luddite Scout when a `scout` binary is available unless `--skip-scout` is passed, or reports `unavailable` when no `scout` binary is installed.
+- **Isolated Python for audit calls**: The desktop backend removes seven `PYTHON*` override environment variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONEXECUTABLE`, `PYTHONOPTIMIZE`) and invokes `skillpack/audit.py` and `skillpack/memory_audit.py` using `python3 -I` (whose `-I` flag ignores `PYTHON*` environment variables and user site-packages). Registered pack maintenance CLIs execute directly via `#!/usr/bin/env python3` after ownership, permission, and symlink checks.
+- **Read-only memory audit and redacted export**: `skillpack/memory_audit.py` opens internal agent SQLite stores strictly with `mode=ro`, emits tiered lint findings without raw secret values, redacts sensitive matches during Markdown export, and gates reversible Markdown purges behind dry-run previews and `plan_sha256` verification.
+- **Dry-run defaults and optional CLI digest pins**: `sync-observed`, `import-skill`, `cleanup`, and `memory_audit purge` default to read-only dry-run previews unless `--apply` is passed (`pack-init` and `restore` execute directly). The desktop app automatically enforces preview `source_sha256` and `plan_sha256` digests, and the CLI enforces `--expected-source-sha256` and `--expected-plan-sha256` during `--apply` when supplied. `import-skill` runs Luddite Scout when a `scout` binary is available unless `--skip-scout` is passed, or reports `unavailable` when no `scout` binary is installed.
 
 ## Testing
 
