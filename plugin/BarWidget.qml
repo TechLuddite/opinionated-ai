@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -272,7 +273,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(440))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -281,11 +282,13 @@ BarWidget {
       spacing: Style.space(8)
 
       // Header row
-      Row {
+      RowLayout {
         width: parent.width
         spacing: Style.space(8)
 
         Text {
+          Layout.fillWidth: true
+          elide: Text.ElideRight
           textFormat: Text.PlainText
           text: strings.t("title")
           color: Commons.Color.popups.text
@@ -295,7 +298,10 @@ BarWidget {
         }
 
         Text {
-          anchors.verticalCenter: parent.verticalCenter
+          Layout.alignment: Qt.AlignVCenter
+          Layout.maximumWidth: Math.round(parent.width * 0.5)
+          elide: Text.ElideRight
+          horizontalAlignment: Text.AlignRight
           textFormat: Text.PlainText
           text: root.checking ? strings.t("status.checking") : root.healthLabel(root.overallHealth)
           color: root.healthColor(root.overallHealth)
@@ -328,13 +334,15 @@ BarWidget {
 
         Column {
           id: driftBannerCol
-          anchors.fill: parent
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
           anchors.margins: Style.space(5)
           spacing: Style.space(2)
 
           Text {
             width: parent.width
-            elide: Text.ElideRight
+            wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: strings.t("drift.banner").arg(Commons.I18n.formatNumber(Number(root.skillDrift.totalChanges || 0)))
             color: Commons.Color.accent
@@ -346,7 +354,7 @@ BarWidget {
           Text {
             visible: Number(root.skillDrift.overrideReviews || 0) > 0
             width: parent.width
-            elide: Text.ElideRight
+            wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: strings.t("drift.overrideReviews").arg(Commons.I18n.formatNumber(Number(root.skillDrift.overrideReviews || 0)))
             color: Commons.Color.popups.text
@@ -367,7 +375,7 @@ BarWidget {
       Flickable {
         visible: root.packs.length > 0
         width: column.width
-        height: Math.min(packListCol.implicitHeight, Style.space(260))
+        height: Math.min(packListCol.implicitHeight, Style.space(300))
         contentWidth: width
         contentHeight: packListCol.implicitHeight
         boundsBehavior: Flickable.StopAtBounds
@@ -383,7 +391,8 @@ BarWidget {
             delegate: Rectangle {
               required property var modelData
               width: packListCol.width
-              height: packCol.implicitHeight + Style.space(12)
+              height: packCol.implicitHeight + Style.space(16)
+              clip: true
               radius: Math.min(4, Style.cornerRadius)
               color: "transparent"
               border.width: 1
@@ -391,15 +400,22 @@ BarWidget {
 
               Column {
                 id: packCol
-                anchors.fill: parent
-                anchors.margins: Style.space(6)
-                spacing: Style.space(2)
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(8)
+                spacing: Style.space(3)
 
-                Row {
+                RowLayout {
                   width: parent.width
-                  spacing: Style.space(6)
+                  spacing: Style.space(8)
 
                   Text {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignTop
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
                     textFormat: Text.PlainText
                     text: String(modelData.name || modelData.id || "")
                     color: Commons.Color.popups.text
@@ -408,7 +424,10 @@ BarWidget {
                     font.bold: true
                   }
                   Text {
-                    anchors.verticalCenter: parent.verticalCenter
+                    Layout.alignment: Qt.AlignTop
+                    Layout.maximumWidth: Math.round(parent.width * 0.42)
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignRight
                     textFormat: Text.PlainText
                     text: root.healthLabel(String(modelData.health || "healthy"))
                     color: root.healthColor(String(modelData.health || "healthy"))
@@ -419,7 +438,7 @@ BarWidget {
 
                 Text {
                   width: parent.width
-                  elide: Text.ElideRight
+                  wrapMode: Text.Wrap
                   textFormat: Text.PlainText
                   text: strings.t("pack.summary")
                     .arg(Commons.I18n.formatNumber(Number(modelData.corpusCount || 0)))
@@ -435,7 +454,7 @@ BarWidget {
                 Text {
                   visible: Boolean(modelData.upstreamSha)
                   width: parent.width
-                  elide: Text.ElideRight
+                  wrapMode: Text.Wrap
                   textFormat: Text.PlainText
                   text: "SHA " + String(modelData.upstreamSha || "")
                     + (modelData.updateState && modelData.updateState !== "unchecked" ? " · " + String(modelData.updateState) : "")
@@ -460,6 +479,7 @@ BarWidget {
       Text {
         visible: root.packs.length === 0
         width: parent.width
+        wrapMode: Text.Wrap
         textFormat: Text.PlainText
         text: strings.t("empty")
         color: Commons.Color.popups.text
@@ -469,12 +489,13 @@ BarWidget {
       }
 
       // Opt-in auto-check interval selector
-      Row {
+      Flow {
         width: parent.width
         spacing: Style.space(6)
 
         Text {
-          anchors.verticalCenter: parent.verticalCenter
+          height: autoCheckRepeater.count > 0 && autoCheckRepeater.itemAt(0) ? autoCheckRepeater.itemAt(0).implicitHeight : implicitHeight
+          verticalAlignment: Text.AlignVCenter
           textFormat: Text.PlainText
           text: strings.t("autoCheck.label")
           color: Commons.Color.popups.text
@@ -484,6 +505,7 @@ BarWidget {
         }
 
         Repeater {
+          id: autoCheckRepeater
           model: [
             { mins: 0, label: strings.t("autoCheck.off") },
             { mins: 30, label: "30m" },
@@ -504,7 +526,7 @@ BarWidget {
       }
 
       // Footer action buttons
-      Row {
+      Flow {
         width: parent.width
         spacing: Style.space(8)
 

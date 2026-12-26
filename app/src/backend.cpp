@@ -6528,12 +6528,7 @@ bool Backend::selectPack(const QString &packId) {
             m_selectedLocalId.clear();
 
             openActivePackDatabases();
-            if (!m_hasProblems && m_hasSkills)
-                m_upstreamSection = QStringLiteral("skills");
-            else if (!m_hasProblems && m_hasAssets)
-                m_upstreamSection = QStringLiteral("assets");
-            else
-                m_upstreamSection = QStringLiteral("corpus");
+            m_upstreamSection = preferredUpstreamSection();
 
             loadUpstreamCategories();
             loadUpstreamSkillSources();
@@ -6993,6 +6988,7 @@ void Backend::populateUpstreamSections() {
         m_hasProblems = false;
         m_hasSkills = false;
         m_hasAssets = false;
+        m_hasNonEmptyAssets = false;
         return;
     }
     QSqlDatabase up = QSqlDatabase::database(m_upConnName);
@@ -7005,6 +7001,19 @@ void Backend::populateUpstreamSections() {
     m_hasProblems = tables.contains("problems");
     m_hasSkills = tables.contains("skills") && tables.contains("skill_docs");
     m_hasAssets = tables.contains("assets");
+    m_hasNonEmptyAssets = m_hasAssets && q.exec("SELECT 1 FROM assets LIMIT 1") && q.next();
+}
+
+QString Backend::preferredUpstreamSection() const {
+    if (m_hasSkills)
+        return QStringLiteral("skills");
+    if (m_hasAssets && m_hasNonEmptyAssets)
+        return QStringLiteral("assets");
+    if (m_hasProblems)
+        return QStringLiteral("corpus");
+    if (m_hasAssets)
+        return QStringLiteral("assets");
+    return QStringLiteral("skills");
 }
 
 void Backend::openActivePackDatabases() {
@@ -7012,6 +7021,7 @@ void Backend::openActivePackDatabases() {
     m_hasProblems = false;
     m_hasSkills = false;
     m_hasAssets = false;
+    m_hasNonEmptyAssets = false;
 
     QString aliasErr;
     const QStringList discoveredUpstreams = collectDiscoverableUpstreamPaths();
@@ -9796,13 +9806,7 @@ void Backend::syncUpstreamFiltersAndNotify(bool prevHasProblems, bool prevHasSki
         return false;
     };
     if (!sectionAvailable(m_upstreamSection)) {
-        QString nextSec = QStringLiteral("corpus");
-        if (m_hasProblems)
-            nextSec = QStringLiteral("corpus");
-        else if (m_hasSkills)
-            nextSec = QStringLiteral("skills");
-        else if (m_hasAssets)
-            nextSec = QStringLiteral("assets");
+        const QString nextSec = preferredUpstreamSection();
         if (nextSec != m_upstreamSection) {
             m_upstreamSection = nextSec;
             filterChanged = true;
