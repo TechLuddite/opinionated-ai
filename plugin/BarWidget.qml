@@ -273,7 +273,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(440))
+    contentWidth: popup.fittedContentWidth(Style.space(500))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -288,6 +288,8 @@ BarWidget {
 
         Text {
           Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          Layout.preferredWidth: 1
           elide: Text.ElideRight
           textFormat: Text.PlainText
           text: strings.t("title")
@@ -298,8 +300,9 @@ BarWidget {
         }
 
         Text {
+          Layout.fillWidth: false
           Layout.alignment: Qt.AlignVCenter
-          Layout.maximumWidth: Math.round(parent.width * 0.5)
+          Layout.maximumWidth: Math.round(column.width * 0.48)
           elide: Text.ElideRight
           horizontalAlignment: Text.AlignRight
           textFormat: Text.PlainText
@@ -314,7 +317,7 @@ BarWidget {
       Text {
         visible: root.lastError !== ""
         width: parent.width
-        wrapMode: Text.Wrap
+        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
         textFormat: Text.PlainText
         text: root.lastError
         color: Commons.Color.urgent
@@ -326,22 +329,24 @@ BarWidget {
       Rectangle {
         visible: Number(root.skillDrift.totalChanges || 0) > 0
         width: parent.width
-        height: driftBannerCol.implicitHeight + Style.space(10)
+        implicitHeight: driftBannerCol.implicitHeight + Style.space(12)
+        height: implicitHeight
         radius: Math.min(4, Style.cornerRadius)
         color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14)
         border.width: 1
         border.color: Commons.Color.accent
 
-        Column {
+        ColumnLayout {
           id: driftBannerCol
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: parent.top
-          anchors.margins: Style.space(5)
+          anchors.margins: Style.space(6)
           spacing: Style.space(2)
 
           Text {
-            width: parent.width
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: strings.t("drift.banner").arg(Commons.I18n.formatNumber(Number(root.skillDrift.totalChanges || 0)))
@@ -353,7 +358,8 @@ BarWidget {
 
           Text {
             visible: Number(root.skillDrift.overrideReviews || 0) > 0
-            width: parent.width
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
             text: strings.t("drift.overrideReviews").arg(Commons.I18n.formatNumber(Number(root.skillDrift.overrideReviews || 0)))
@@ -391,14 +397,15 @@ BarWidget {
             delegate: Rectangle {
               required property var modelData
               width: packListCol.width
-              height: packCol.implicitHeight + Style.space(16)
+              implicitHeight: packCol.implicitHeight + Style.space(16)
+              height: implicitHeight
               clip: true
               radius: Math.min(4, Style.cornerRadius)
               color: "transparent"
               border.width: 1
               border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.16)
 
-              Column {
+              ColumnLayout {
                 id: packCol
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -407,15 +414,15 @@ BarWidget {
                 spacing: Style.space(3)
 
                 RowLayout {
-                  width: parent.width
+                  Layout.fillWidth: true
                   spacing: Style.space(8)
 
                   Text {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 1
                     Layout.alignment: Qt.AlignTop
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 2
-                    elide: Text.ElideRight
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                     textFormat: Text.PlainText
                     text: String(modelData.name || modelData.id || "")
                     color: Commons.Color.popups.text
@@ -424,9 +431,10 @@ BarWidget {
                     font.bold: true
                   }
                   Text {
+                    Layout.fillWidth: false
                     Layout.alignment: Qt.AlignTop
-                    Layout.maximumWidth: Math.round(parent.width * 0.42)
-                    elide: Text.ElideRight
+                    Layout.maximumWidth: Math.round(packCol.width * 0.42)
+                    wrapMode: Text.Wrap
                     horizontalAlignment: Text.AlignRight
                     textFormat: Text.PlainText
                     text: root.healthLabel(String(modelData.health || "healthy"))
@@ -437,7 +445,8 @@ BarWidget {
                 }
 
                 Text {
-                  width: parent.width
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
                   wrapMode: Text.Wrap
                   textFormat: Text.PlainText
                   text: strings.t("pack.summary")
@@ -453,8 +462,9 @@ BarWidget {
 
                 Text {
                   visible: Boolean(modelData.upstreamSha)
-                  width: parent.width
-                  wrapMode: Text.Wrap
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                   textFormat: Text.PlainText
                   text: "SHA " + String(modelData.upstreamSha || "")
                     + (modelData.updateState && modelData.updateState !== "unchecked" ? " · " + String(modelData.updateState) : "")

@@ -176,9 +176,12 @@ class PluginTests(unittest.TestCase):
         self.assertIn("remoteCache", qml)
         self.assertNotIn(".slice(0, 20)", qml)
         self.assertIn("import QtQuick.Layouts", qml)
-        self.assertIn("Style.space(440)", qml)
+        self.assertIn("Style.space(500)", qml)
         self.assertIn("RowLayout", qml)
+        self.assertIn("ColumnLayout", qml)
+        self.assertIn("Layout.minimumWidth: 0", qml)
         self.assertIn("wrapMode: Text.Wrap", qml)
+        self.assertIn("Text.WrapAtWordBoundaryOrAnywhere", qml)
         self.assertIn("elide: Text.ElideRight", qml)
         self.assertIn("Flow", qml)
 

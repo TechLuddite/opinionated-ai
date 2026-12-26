@@ -21,6 +21,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QWheelEvent>
 #include <QtTest>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -12362,6 +12363,99 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
         QVERIFY(backend.addPack("assets-only", "Assets Default", "", assetsUp, assetsLoc, "", "", ""));
         QVERIFY(backend.selectPack("assets-only"));
         QCOMPARE(backend.upstreamSection(), QStringLiteral("assets"));
+    }
+
+    void smoothWheelScrollAndMomentum() {
+        IsolatedEnvGuard env(false);
+        const QString regPath = env.path() + "/scroll_reg.db";
+        const QString upPath = env.path() + "/scroll_up.db";
+        const QString locPath = env.path() + "/scroll_loc/local.db";
+        createSyntheticUpstreamDb(upPath, "scroll-pack", "Scroll Pack", "prob-scroll", "Scroll Problem");
+        {
+            const QString cname = QStringLiteral("seed_scroll_pack");
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(upPath);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                for (int i = 1; i <= 30; ++i) {
+                    const QString slug = QStringLiteral("skill-%1").arg(i, 2, 10, QLatin1Char('0'));
+                    q.prepare("INSERT INTO skills VALUES (?, ?, '[\"SKILL.md\"]')");
+                    q.addBindValue(slug);
+                    q.addBindValue(QStringLiteral("Scroll test skill %1").arg(i));
+                    QVERIFY(q.exec());
+                    q.prepare("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES (?, 'SKILL.md', ?, 'body')");
+                    q.addBindValue(slug);
+                    q.addBindValue(QStringLiteral("Skill %1").arg(i));
+                    QVERIFY(q.exec());
+                }
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+        }
+
+        Theme theme(env.path());
+        Translator translator(env.path() + "/language");
+        Backend backend(regPath, nullptr, false);
+        QVERIFY(backend.addPack("scroll-pack", "Scroll Pack", "", upPath, locPath, "", "", ""));
+        QVERIFY(backend.selectPack("scroll-pack"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("initialTab", QStringLiteral("upstream"));
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window != nullptr);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *list = item(window->contentItem(), "upstreamList");
+        QVERIFY(list != nullptr);
+        QTRY_VERIFY(list->property("contentHeight").toReal() > list->property("height").toReal());
+
+        const QPointF scenePos = list->mapToScene(QPointF(list->width() * 0.5, list->height() * 0.5));
+        const QPointF globalPos = window->mapToGlobal(scenePos);
+        auto sendWheel = [&](QPoint pixelDelta, QPoint angleDelta) {
+            QWheelEvent ev(scenePos, globalPos, pixelDelta, angleDelta,
+                           Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(window, &ev);
+        };
+
+        // Mouse wheel downward triggers boosted scrolling and continues via kinetic momentum.
+        list->setProperty("contentY", 0.0);
+        sendWheel(QPoint(0, 0), QPoint(0, -120));
+        QTRY_VERIFY(list->property("contentY").toReal() > 10.0);
+        const qreal earlyY = list->property("contentY").toReal();
+        QTest::qWait(250);
+        const qreal finalY = list->property("contentY").toReal();
+        QVERIFY2(finalY > earlyY, qPrintable(QStringLiteral("expected momentum: early=%1 final=%2").arg(earlyY).arg(finalY)));
+        QVERIFY2(finalY >= 90.0, qPrintable(QStringLiteral("expected boosted wheel distance: final=%1").arg(finalY)));
+
+        // Mouse wheel upward scrolls back toward the top.
+        sendWheel(QPoint(0, 0), QPoint(0, 120));
+        QTRY_VERIFY(list->property("contentY").toReal() < finalY - 40.0);
+
+        // Touchpad pixelDelta applies touchpadScale boost and coasts after finger lift.
+        QMetaObject::invokeMethod(list, "cancelFlick");
+        list->setProperty("contentY", 0.0);
+        for (int i = 0; i < 3; ++i) {
+            sendWheel(QPoint(0, -12), QPoint(0, -12));
+            QTest::qWait(16);
+        }
+        const qreal afterBurstY = list->property("contentY").toReal();
+        QVERIFY2(afterBurstY >= 80.0, qPrintable(QStringLiteral("expected touchpadScale boost: afterBurst=%1").arg(afterBurstY)));
+        QTest::qWait(250);
+        const qreal afterCoastY = list->property("contentY").toReal();
+        QVERIFY2(afterCoastY > afterBurstY + 20.0, qPrintable(QStringLiteral("expected touchpad coasting: burst=%1 coast=%2").arg(afterBurstY).arg(afterCoastY)));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 };
 
