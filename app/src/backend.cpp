@@ -10718,20 +10718,20 @@ void Backend::setAuditError(const QString &err) {
     emit auditChanged();
 }
 
-QString Backend::resolveAuditScriptPath(QString *errOut) const {
+QString Backend::resolveSkillpackScriptPath(const QString &fileName, const char *envVar, QString *errOut) const {
     auto verifyCandidate = [&](const QString &rawPath, bool *foundEntryOut) -> QString {
         if (foundEntryOut)
             *foundEntryOut = false;
         const QString trimmed = rawPath.trimmed();
         if (trimmed.isEmpty() || containsNulByte(trimmed)) {
             if (errOut)
-                *errOut = QStringLiteral("Invalid empty or NUL-containing audit script path");
+                *errOut = QStringLiteral("Invalid empty or NUL-containing script path");
             return {};
         }
         const QString abs = absoluteNormalizedPath(trimmed);
         if (abs.isEmpty() || !abs.startsWith('/')) {
             if (errOut)
-                *errOut = QStringLiteral("Audit script path must be absolute: %1").arg(rawPath);
+                *errOut = QStringLiteral("Script path must be absolute: %1").arg(rawPath);
             return {};
         }
         struct stat st {};
@@ -10740,7 +10740,7 @@ QString Backend::resolveAuditScriptPath(QString *errOut) const {
             if (errno != ENOENT && foundEntryOut)
                 *foundEntryOut = true;
             if (errOut) {
-                *errOut = QStringLiteral("Cannot inspect audit script %1: %2")
+                *errOut = QStringLiteral("Cannot inspect script %1: %2")
                               .arg(abs, QString::fromLocal8Bit(std::strerror(errno)));
             }
             return {};
@@ -10749,58 +10749,58 @@ QString Backend::resolveAuditScriptPath(QString *errOut) const {
             *foundEntryOut = true;
         if (S_ISLNK(st.st_mode)) {
             if (errOut)
-                *errOut = QStringLiteral("Refusing symlinked audit script: %1").arg(abs);
+                *errOut = QStringLiteral("Refusing symlinked script: %1").arg(abs);
             return {};
         }
         if (!S_ISREG(st.st_mode)) {
             if (errOut)
-                *errOut = QStringLiteral("Audit script is not a regular file: %1").arg(abs);
+                *errOut = QStringLiteral("Script is not a regular file: %1").arg(abs);
             return {};
         }
         const uid_t myUid = ::geteuid();
         if (st.st_uid != myUid && st.st_uid != 0) {
             if (errOut)
-                *errOut = QStringLiteral("Refusing untrusted owner on audit script: %1").arg(abs);
+                *errOut = QStringLiteral("Refusing untrusted owner on script: %1").arg(abs);
             return {};
         }
         if ((st.st_mode & 0022) != 0) {
             if (errOut)
-                *errOut = QStringLiteral("Refusing group- or world-writable audit script: %1").arg(abs);
+                *errOut = QStringLiteral("Refusing group- or world-writable script: %1").arg(abs);
             return {};
         }
-        if (QFileInfo(abs).fileName() != QStringLiteral("audit.py")) {
+        if (QFileInfo(abs).fileName() != fileName) {
             if (errOut)
-                *errOut = QStringLiteral("Refusing unexpected audit script filename: %1").arg(abs);
+                *errOut = QStringLiteral("Refusing unexpected script filename: %1").arg(abs);
             return {};
         }
         if (!validateDirAncestry(QFileInfo(abs).path(), errOut, true))
             return {};
         if (::access(rawBa.constData(), R_OK) != 0) {
             if (errOut)
-                *errOut = QStringLiteral("Audit script is not readable: %1").arg(abs);
+                *errOut = QStringLiteral("Script is not readable: %1").arg(abs);
             return {};
         }
         return abs;
     };
 
-    if (qEnvironmentVariableIsSet("OPINIONATED_AUDIT_SCRIPT")) {
-        const QString envPath = qEnvironmentVariable("OPINIONATED_AUDIT_SCRIPT");
+    if (envVar && qEnvironmentVariableIsSet(envVar)) {
+        const QString envPath = qEnvironmentVariable(envVar);
         return verifyCandidate(envPath, nullptr);
     }
 
     QStringList candidates;
     const QString appDir = QCoreApplication::applicationDirPath();
     if (!appDir.isEmpty()) {
-        candidates << (appDir + QStringLiteral("/../../skillpack/audit.py"));
-        candidates << (appDir + QStringLiteral("/../skillpack/audit.py"));
-        candidates << (appDir + QStringLiteral("/skillpack/audit.py"));
-        candidates << (appDir + QStringLiteral("/../share/opinionated/skillpack/audit.py"));
+        candidates << (appDir + QStringLiteral("/../../skillpack/") + fileName);
+        candidates << (appDir + QStringLiteral("/../skillpack/") + fileName);
+        candidates << (appDir + QStringLiteral("/skillpack/") + fileName);
+        candidates << (appDir + QStringLiteral("/../share/opinionated/skillpack/") + fileName);
     }
     const QStringList dataHits = QStandardPaths::locateAll(
-        QStandardPaths::GenericDataLocation, QStringLiteral("opinionated/skillpack/audit.py"));
+        QStandardPaths::GenericDataLocation, QStringLiteral("opinionated/skillpack/") + fileName);
     for (const QString &hit : dataHits)
         candidates << hit;
-    candidates << QStringLiteral("/usr/share/opinionated/skillpack/audit.py");
+    candidates << (QStringLiteral("/usr/share/opinionated/skillpack/") + fileName);
 
     QSet<QString> seen;
     for (const QString &cand : candidates) {
@@ -10817,8 +10817,12 @@ QString Backend::resolveAuditScriptPath(QString *errOut) const {
     }
 
     if (errOut)
-        *errOut = QStringLiteral("Could not locate verified skillpack/audit.py");
+        *errOut = QStringLiteral("Could not locate verified skillpack/%1").arg(fileName);
     return {};
+}
+
+QString Backend::resolveAuditScriptPath(QString *errOut) const {
+    return resolveSkillpackScriptPath(QStringLiteral("audit.py"), "OPINIONATED_AUDIT_SCRIPT", errOut);
 }
 
 bool Backend::observedPackRegistered() const {
@@ -10865,7 +10869,9 @@ QVariantList Backend::userEditablePacks() const {
 void Backend::startAuditProcess(AuditOp op, const QString &action, const QStringList &subArgs,
                                 bool passRegistry, const QString &targetPackId,
                                 const QString &targetManifest,
-                                const QVariantMap &pendingPreviewParams) {
+                                const QVariantMap &pendingPreviewParams,
+                                const QString &scriptName,
+                                const char *scriptEnvVar) {
     if (m_auditBusy || m_busy) {
         const QString msg = QStringLiteral("Another backend action is already running");
         setAuditError(msg);
@@ -10873,7 +10879,7 @@ void Backend::startAuditProcess(AuditOp op, const QString &action, const QString
         return;
     }
     QString scriptErr;
-    const QString auditScript = resolveAuditScriptPath(&scriptErr);
+    const QString auditScript = resolveSkillpackScriptPath(scriptName, scriptEnvVar, &scriptErr);
     if (auditScript.isEmpty()) {
         const QString safeErr = formatDisplayText(scriptErr);
         appendLog(safeErr);
@@ -10938,7 +10944,7 @@ void Backend::startAuditProcess(AuditOp op, const QString &action, const QString
     loggedArgs.reserve(subArgs.size());
     for (const QString &arg : subArgs)
         loggedArgs << formatDisplayPath(arg);
-    appendLog(QStringLiteral("$ python3 -I audit.py %1").arg(loggedArgs.join(' ')));
+    appendLog(QStringLiteral("$ python3 -I %1 %2").arg(scriptName, loggedArgs.join(' ')));
     m_auditTimeout.start();
     m_auditProc.start(pythonBin, fullArgs);
 }
@@ -11087,9 +11093,224 @@ void Backend::handleAuditProcessFinished(AuditOp op, const QString &action, int 
         runSkillAudit();
         break;
     }
+    case AuditOp::MemoryAudit: {
+        m_memoryReport = payload;
+        emit memoryChanged();
+        const QVariantMap summary = payload.value(QStringLiteral("summary")).toMap();
+        setNotice(QStringLiteral("Memory audit: %1 entries (~%2 tok, %3 high lint)")
+                      .arg(summary.value(QStringLiteral("total_entries")).toInt())
+                      .arg(summary.value(QStringLiteral("total_tokens")).toInt())
+                      .arg(summary.value(QStringLiteral("lint_high_entries")).toInt()));
+        break;
+    }
+    case AuditOp::MemoryPurgePlan: {
+        m_memoryPurgePlan = payload;
+        emit memoryPurgePlanChanged();
+        setNotice(QStringLiteral("Purge preview: %1 file(s) (%2 B)")
+                      .arg(payload.value(QStringLiteral("items")).toList().size())
+                      .arg(payload.value(QStringLiteral("total_bytes")).toInt()));
+        break;
+    }
+    case AuditOp::MemoryPurgeApply: {
+        m_memoryPurgePlan = payload;
+        m_lastMemoryPurgeManifest = payload.value(QStringLiteral("manifest_path")).toString();
+        emit memoryPurgePlanChanged();
+        setNotice(QStringLiteral("Purged %1 memory file(s)")
+                      .arg(payload.value(QStringLiteral("purged_count")).toInt()));
+        runMemoryAudit();
+        break;
+    }
+    case AuditOp::MemoryPurgeRestore: {
+        if (!targetManifest.isEmpty() && m_lastMemoryPurgeManifest == targetManifest)
+            m_lastMemoryPurgeManifest.clear();
+        m_memoryPurgePlan.clear();
+        emit memoryPurgePlanChanged();
+        setNotice(QStringLiteral("Restored %1 memory file(s)")
+                      .arg(payload.value(QStringLiteral("restored_count")).toInt()));
+        runMemoryAudit();
+        break;
+    }
+    case AuditOp::MemoryPromote: {
+        loadPacksFromRegistry();
+        if (!targetPackId.isEmpty() && m_activePackId == targetPackId && !m_editorDirty)
+            reloadLocalList();
+        setNotice(QStringLiteral("Promoted memory to %1:%2")
+                      .arg(payload.value(QStringLiteral("pack_id")).toString(),
+                           payload.value(QStringLiteral("local_id")).toString()));
+        break;
+    }
+    case AuditOp::MemoryExport: {
+        const QString md = payload.value(QStringLiteral("markdown")).toString();
+        copyToClipboard(md);
+        const int red = payload.value(QStringLiteral("redacted_entries")).toInt();
+        setNotice(red > 0
+                      ? QStringLiteral("Copied memory Markdown (%1 high-severity entry redacted)").arg(red)
+                      : QStringLiteral("Copied memory Markdown to clipboard"));
+        break;
+    }
     case AuditOp::None:
         break;
     }
+}
+
+void Backend::runMemoryAudit() {
+    startAuditProcess(AuditOp::MemoryAudit, QStringLiteral("Memory audit"),
+                      {QStringLiteral("audit"), QStringLiteral("--json")},
+                      false, {}, {}, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
+}
+
+void Backend::clearMemoryPurgePlan() {
+    if (m_memoryPurgePlan.isEmpty())
+        return;
+    m_memoryPurgePlan.clear();
+    emit memoryPurgePlanChanged();
+}
+
+void Backend::runPlanMemoryPurge(const QStringList &paths) {
+    QStringList clean;
+    for (const QString &p : paths) {
+        const QString t = p.trimmed();
+        if (!t.isEmpty() && !containsNulByte(t) && QFileInfo(t).isAbsolute() && !t.startsWith(QLatin1Char('-')))
+            clean << t;
+    }
+    if (clean.isEmpty()) {
+        const QString err = QStringLiteral("Select at least one Markdown memory file to purge");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    clean.sort();
+    clean.removeDuplicates();
+    QStringList args{QStringLiteral("purge")};
+    args << QStringLiteral("--json") << QStringLiteral("--");
+    args << clean;
+    startAuditProcess(AuditOp::MemoryPurgePlan, QStringLiteral("Preview memory purge"),
+                      args, false, {}, {}, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
+}
+
+void Backend::runApplyMemoryPurge(const QStringList &paths) {
+    QStringList clean;
+    for (const QString &p : paths) {
+        const QString t = p.trimmed();
+        if (!t.isEmpty() && !containsNulByte(t) && QFileInfo(t).isAbsolute() && !t.startsWith(QLatin1Char('-')))
+            clean << t;
+    }
+    clean.sort();
+    clean.removeDuplicates();
+
+    QStringList planned;
+    for (const QVariant &v : m_memoryPurgePlan.value(QStringLiteral("items")).toList())
+        planned << v.toMap().value(QStringLiteral("entry_path")).toString();
+    planned.sort();
+    planned.removeDuplicates();
+
+    const QString planSha = m_memoryPurgePlan.value(QStringLiteral("plan_sha256")).toString().trimmed().toLower();
+    static const QRegularExpression shaRe(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+    const bool valid = !clean.isEmpty()
+        && !m_memoryPurgePlan.isEmpty()
+        && !m_memoryPurgePlan.value(QStringLiteral("apply")).toBool()
+        && clean == planned
+        && shaRe.match(planSha).hasMatch();
+    if (!valid) {
+        const QString err = QStringLiteral("Memory purge preview is missing or stale for the selected files; run Preview Purge first");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{
+        QStringLiteral("purge"),
+        QStringLiteral("--apply"),
+        QStringLiteral("--expected-plan-sha256"), planSha,
+        QStringLiteral("--json"),
+        QStringLiteral("--"),
+    };
+    args << clean;
+    startAuditProcess(AuditOp::MemoryPurgeApply, QStringLiteral("Apply memory purge"),
+                      args, false, {}, {}, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
+}
+
+void Backend::runRestoreMemoryPurge(const QString &manifestPath, bool force) {
+    const QString mp = manifestPath.trimmed();
+    if (mp.isEmpty() || containsNulByte(mp) || !QFileInfo(mp).isAbsolute() || mp.startsWith(QLatin1Char('-'))) {
+        const QString err = QStringLiteral("Invalid memory purge manifest path: %1").arg(formatDisplayPath(manifestPath));
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    struct stat st {};
+    if (::lstat(QFile::encodeName(mp).constData(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)
+        || st.st_uid != ::geteuid()) {
+        const QString err = QStringLiteral("Refusing missing, symlinked, or untrusted purge manifest: %1")
+                                .arg(formatDisplayPath(mp));
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("restore"), mp};
+    if (force)
+        args << QStringLiteral("--force");
+    args << QStringLiteral("--json");
+    startAuditProcess(AuditOp::MemoryPurgeRestore, QStringLiteral("Restore purged memories"),
+                      args, false, {}, mp, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
+}
+
+void Backend::runPromoteMemory(const QString &entryId, const QString &packId,
+                               const QString &kind, bool allowSensitive, bool apply) {
+    const QString eid = entryId.trimmed();
+    const QString pid = packId.trimmed();
+    const QString k = kind.trimmed().isEmpty() ? QStringLiteral("logbook") : kind.trimmed();
+    if (eid.isEmpty() || containsNulByte(eid) || eid.startsWith(QLatin1Char('-'))) {
+        const QString err = QStringLiteral("Invalid memory entry ID");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    if (!isValidPackId(pid)) {
+        const QString err = QStringLiteral("Invalid target pack ID '%1'").arg(packId);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    static const QStringList validKinds{
+        QStringLiteral("override"), QStringLiteral("device"), QStringLiteral("env"), QStringLiteral("logbook")
+    };
+    if (!validKinds.contains(k)) {
+        const QString err = QStringLiteral("Invalid local entry kind '%1'").arg(kind);
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{
+        QStringLiteral("promote"), eid,
+        QStringLiteral("--pack"), pid,
+        QStringLiteral("--kind"), k,
+    };
+    if (allowSensitive)
+        args << QStringLiteral("--allow-sensitive");
+    if (apply)
+        args << QStringLiteral("--apply");
+    args << QStringLiteral("--json");
+    startAuditProcess(AuditOp::MemoryPromote, QStringLiteral("Promote memory"),
+                      args, true, pid, {}, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
+}
+
+void Backend::exportMemoryToClipboard(const QString &entryId) {
+    const QString eid = entryId.trimmed();
+    if (eid.isEmpty() || containsNulByte(eid) || eid.startsWith(QLatin1Char('-'))) {
+        const QString err = QStringLiteral("Invalid memory entry ID");
+        setAuditError(err);
+        setNotice(err);
+        return;
+    }
+    QStringList args{QStringLiteral("export"), eid, QStringLiteral("--json")};
+    startAuditProcess(AuditOp::MemoryExport, QStringLiteral("Export memory"),
+                      args, false, {}, {}, {},
+                      QStringLiteral("memory_audit.py"), "OPINIONATED_MEMORY_SCRIPT");
 }
 
 void Backend::runSkillAudit() {

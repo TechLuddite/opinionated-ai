@@ -65,6 +65,11 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList userEditablePacks READ userEditablePacks NOTIFY packsChanged)
     Q_PROPERTY(bool observedPackRegistered READ observedPackRegistered NOTIFY packsChanged)
 
+    // Agent memory audit, reader, toggle audit, lint, reversible purge, and promote/export state
+    Q_PROPERTY(QVariantMap memoryReport READ memoryReport NOTIFY memoryChanged)
+    Q_PROPERTY(QVariantMap memoryPurgePlan READ memoryPurgePlan NOTIFY memoryPurgePlanChanged)
+    Q_PROPERTY(QString lastMemoryPurgeManifest READ lastMemoryPurgeManifest NOTIFY memoryPurgePlanChanged)
+
 public:
     explicit Backend(const QString &registryPath = {}, QObject *parent = nullptr, bool autoDiscover = true,
                      const QString &initialPackId = {});
@@ -207,6 +212,21 @@ public:
     Q_INVOKABLE bool openObservedSkill(const QString &slugOrCanonicalKey = {});
     Q_INVOKABLE bool openObservedOverride(const QString &overrideId);
 
+    // Agent memory audit, reader, reversible purge, and promote/export
+    QVariantMap memoryReport() const { return m_memoryReport; }
+    QVariantMap memoryPurgePlan() const { return m_memoryPurgePlan; }
+    QString lastMemoryPurgeManifest() const { return m_lastMemoryPurgeManifest; }
+
+    Q_INVOKABLE void runMemoryAudit();
+    Q_INVOKABLE void runPlanMemoryPurge(const QStringList &paths);
+    Q_INVOKABLE void runApplyMemoryPurge(const QStringList &paths);
+    Q_INVOKABLE void runRestoreMemoryPurge(const QString &manifestPath, bool force = false);
+    Q_INVOKABLE void clearMemoryPurgePlan();
+    Q_INVOKABLE void runPromoteMemory(const QString &entryId, const QString &packId,
+                                        const QString &kind = QStringLiteral("logbook"),
+                                        bool allowSensitive = false, bool apply = true);
+    Q_INVOKABLE void exportMemoryToClipboard(const QString &entryId);
+
 signals:
     void packsChanged();
     void activePackChanged();
@@ -223,6 +243,8 @@ signals:
     void observedDiffChanged();
     void importPreviewChanged();
     void cleanupPlanChanged();
+    void memoryChanged();
+    void memoryPurgePlanChanged();
     void maintenanceLogChanged();
     void noticeChanged();
     void lastErrorChanged();
@@ -326,14 +348,23 @@ private:
         PlanCleanup,
         ApplyCleanup,
         RestoreCleanup,
+        MemoryAudit,
+        MemoryPurgePlan,
+        MemoryPurgeApply,
+        MemoryPurgeRestore,
+        MemoryPromote,
+        MemoryExport,
     };
 
+    QString resolveSkillpackScriptPath(const QString &fileName, const char *envVar, QString *errOut = nullptr) const;
     QString resolveAuditScriptPath(QString *errOut = nullptr) const;
     void setAuditError(const QString &err);
     void startAuditProcess(AuditOp op, const QString &action, const QStringList &subArgs,
                            bool passRegistry = true, const QString &targetPackId = {},
                            const QString &targetManifest = {},
-                           const QVariantMap &pendingPreviewParams = {});
+                           const QVariantMap &pendingPreviewParams = {},
+                           const QString &scriptName = QStringLiteral("audit.py"),
+                           const char *scriptEnvVar = "OPINIONATED_AUDIT_SCRIPT");
     void handleAuditProcessFinished(AuditOp op, const QString &action, int code, QProcess::ExitStatus status,
                                     const QByteArray &stdoutData, bool stdoutTruncated,
                                     const QByteArray &stderrData, const QString &targetPackId,
@@ -429,4 +460,7 @@ private:
     QVariantMap m_importPreview;
     QVariantMap m_cleanupPlan;
     QString m_lastCleanupManifest;
+    QVariantMap m_memoryReport;
+    QVariantMap m_memoryPurgePlan;
+    QString m_lastMemoryPurgeManifest;
 };
