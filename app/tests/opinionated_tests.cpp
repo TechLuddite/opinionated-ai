@@ -12457,6 +12457,120 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
+
+    void upstreamSkillTierFilterAndBadges() {
+        IsolatedEnvGuard env(false);
+        const QString regPath = env.path() + "/tier_reg.db";
+        const QString packDir = env.path() + "/observed_pack";
+        QVERIFY(QDir().mkpath(packDir));
+        const QString upPath = packDir + "/upstream.db";
+        const QString locPath = packDir + "/local/local.db";
+        createSyntheticUpstreamDb(upPath, "obs-tier-pack", "Observed Tier Pack", "prob-t", "Tier Problem");
+        {
+            const QString cname = QStringLiteral("seed_tier_pack");
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(upPath);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                QVERIFY(q.exec("INSERT INTO skills VALUES ('user--one', 'User standalone skill', '[\"SKILL.md\",\"notes.md\"]')"));
+                QVERIFY(q.exec("INSERT INTO skills VALUES ('os--two', 'OS stock skill', '[\"SKILL.md\"]')"));
+                QVERIFY(q.exec("INSERT INTO skills VALUES ('plug--three', 'Plugin skill', '[\"SKILL.md\"]')"));
+                QVERIFY(q.exec("INSERT INTO skills VALUES ('vend--four', 'Vendor skill', '[\"SKILL.md\"]')"));
+                QVERIFY(q.exec("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('user--one', 'SKILL.md', 'User One', 'u1')"));
+                QVERIFY(q.exec("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('user--one', 'notes.md', 'User Notes', 'u2')"));
+                QVERIFY(q.exec("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('os--two', 'SKILL.md', 'OS Two', 'o1')"));
+                QVERIFY(q.exec("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('plug--three', 'SKILL.md', 'Plug Three', 'p1')"));
+                QVERIFY(q.exec("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('vend--four', 'SKILL.md', 'Vend Four', 'v1')"));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+        }
+
+        // Write snapshot-manifest.json matching obs-tier-pack, leaving pre-seeded 'omarchy' untiered.
+        const QByteArray manifest = R"JSON({
+          "schema_version": 1,
+          "pack_id": "obs-tier-pack",
+          "skills": [
+            {"slug": "user--one", "tier": "user-actionable"},
+            {"slug": "os--two", "tier": "os-stock"},
+            {"slug": "plug--three", "tier": "plugin-managed"},
+            {"slug": "vend--four", "tier": "vendor-builtin"}
+          ]
+        })JSON";
+        QVERIFY(write(packDir + "/snapshot-manifest.json", manifest));
+
+        // Add a second pack without snapshot-manifest.json to verify tiers stay empty there.
+        const QString plainDir = env.path() + "/plain_pack";
+        QVERIFY(QDir().mkpath(plainDir));
+        const QString plainUp = plainDir + "/upstream.db";
+        const QString plainLoc = plainDir + "/local/local.db";
+        createSyntheticUpstreamDb(plainUp, "plain-tier-pack", "Plain Pack", "prob-p", "Plain Problem");
+
+        Backend backend(regPath, nullptr, false);
+        QVERIFY(backend.addPack("plain-tier-pack", "Plain Pack", "", plainUp, plainLoc, "", "", ""));
+        QVERIFY(backend.selectPack("plain-tier-pack"));
+        QVERIFY(backend.upstreamSkillTiers().isEmpty());
+
+        QVERIFY(backend.addPack("obs-tier-pack", "Observed Tier Pack", "", upPath, locPath, "", "", ""));
+        QVERIFY(backend.selectPack("obs-tier-pack"));
+        QCOMPARE(backend.upstreamSection(), QStringLiteral("skills"));
+
+        QStringList tierKeys;
+        for (const QVariant &v : backend.upstreamSkillTiers())
+            tierKeys << v.toMap().value("key").toString();
+        QCOMPARE(tierKeys, (QStringList{"", "user-actionable", "os-stock", "plugin-managed", "vendor-builtin", "__none__"}));
+
+        const int totalDocs = backend.upstreamTotalCount();
+        QCOMPARE(totalDocs, 6);
+
+        // Filter to user-actionable; total stays unfiltered, tier field populated on items.
+        backend.setUpstreamSkillTier("user-actionable");
+        QCOMPARE(backend.upstreamItems().size(), 2);
+        QCOMPARE(backend.upstreamTotalCount(), totalDocs);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("tier").toString(), QStringLiteral("user-actionable"));
+
+        // Combine tier + docFilter.
+        backend.setUpstreamSkillDocFilter("skill_md");
+        QCOMPARE(backend.upstreamItems().size(), 1);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("id").toString(), QStringLiteral("skill:user--one/SKILL.md"));
+
+        // Untiered filter matches pre-seeded 'omarchy'.
+        backend.setUpstreamSkillDocFilter("");
+        backend.setUpstreamSkillTier("__none__");
+        QCOMPARE(backend.upstreamItems().size(), 1);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("id").toString(), QStringLiteral("skill:omarchy/SKILL.md"));
+
+        // Direct openUpstreamBySlug clears active tier filter and populates selectedUpstream.tier.
+        QVERIFY(backend.openUpstreamBySlug("skill:vend--four/SKILL.md"));
+        QVERIFY(backend.upstreamSkillTier().isEmpty());
+        QCOMPARE(backend.selectedUpstream().value("tier").toString(), QStringLiteral("vendor-builtin"));
+
+        // Verify QML shows tier filter combo and detail tier badge.
+        Theme theme(env.path());
+        Translator translator(env.path() + "/language");
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("initialTab", QStringLiteral("upstream"));
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window != nullptr);
+        auto *combo = item(window->contentItem(), "upstreamSkillTierCombo");
+        auto *badge = item(window->contentItem(), "upstreamDetailTierBadge");
+        QVERIFY(combo != nullptr);
+        QVERIFY(combo->isVisible());
+        QVERIFY(badge != nullptr);
+        QVERIFY(badge->isVisible());
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
 };
 
 QTEST_MAIN(OpinionatedTests)
