@@ -12202,6 +12202,116 @@ echo '{"pack_id":"p32repo","upstream":{"upstream_repo":"acme/r32-pack"},"update"
         QVERIFY(item(window->contentItem(), "tabMemory") != nullptr);
         QTRY_VERIFY_WITH_TIMEOUT(!backend.auditBusy(), 15000);
     }
+
+    void upstreamSkillsSourceFilterAndFtsSearch() {
+        IsolatedEnvGuard env(false);
+        const QString regPath = env.xdgData() + "/opinionated/registry.db";
+        const QString upPath = env.path() + "/skills_filter_up.db";
+        const QString locPath = env.path() + "/skills_filter_loc/local.db";
+        QVERIFY(QDir().mkpath(env.xdgData() + "/opinionated"));
+        createSyntheticUpstreamDb(upPath, "skill-filter-pack", "Skill Filter Pack", "s1", "Sym 1");
+
+        // Seed prefixed and unprefixed skills + skill_sections_fts entries.
+        {
+            const QString cname = QStringLiteral("seed_skill_filter");
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", cname);
+                db.setDatabaseName(upPath);
+                QVERIFY(db.open());
+                QSqlQuery q(db);
+                auto execOk = [&](const QString &sql) {
+                    QVERIFY(q.exec(sql));
+                };
+                execOk("INSERT INTO skills VALUES ('agents--alpha', 'Alpha metadata', '[\"SKILL.md\",\"ref.md\"]')");
+                execOk("INSERT INTO skills VALUES ('claude-plugin--beta', 'Beta tool with needleterm', '[\"SKILL.md\"]')");
+                execOk("INSERT INTO skills VALUES ('grok-bundled--gamma', 'Gamma workflow', '[\"SKILL.md\"]')");
+                execOk("INSERT INTO skills VALUES ('plain-skill', 'Unprefixed skill', '[\"SKILL.md\"]')");
+                execOk("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('agents--alpha', 'SKILL.md', 'Alpha', 'alpha body')");
+                execOk("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('agents--alpha', 'ref.md', 'Alpha Ref', 'contains unique needleterm inside body')");
+                execOk("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('claude-plugin--beta', 'SKILL.md', 'Beta', 'beta body')");
+                execOk("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('grok-bundled--gamma', 'SKILL.md', 'Gamma', 'gamma body')");
+                execOk("INSERT INTO skill_docs(skill_name, filename, title, body) VALUES ('plain-skill', 'SKILL.md', 'Plain', 'plain body')");
+                execOk("INSERT INTO skill_sections(section_id, skill_name, filename, heading, level, seq, body) VALUES ('sec-a-ref', 'agents--alpha', 'ref.md', 'Alpha Ref', 1, 1, 'contains unique needleterm inside body')");
+                execOk("INSERT INTO skill_sections_fts(heading, skill_name, filename, body, section_id) VALUES ('Alpha Ref', 'agents--alpha', 'ref.md', 'contains unique needleterm inside body', 'sec-a-ref')");
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(cname);
+        }
+
+        Backend backend(regPath, nullptr, false);
+        QVERIFY(backend.addPack("skill-filter-pack", "Skill Filter Pack", "", upPath, locPath, "", "", ""));
+        QVERIFY(backend.selectPack("skill-filter-pack"));
+        backend.setUpstreamSection("skills");
+
+        // Total includes pre-seeded 'omarchy' doc + 5 added docs = 6.
+        const int totalAll = backend.upstreamTotalCount();
+        QCOMPARE(totalAll, 6);
+        QCOMPARE(backend.upstreamItems().size(), totalAll);
+
+        // Sources list includes All + agents + claude-plugin + grok-bundled + Other.
+        QStringList srcKeys;
+        for (const QVariant &v : backend.upstreamSkillSources())
+            srcKeys << v.toMap().value("key").toString();
+        QCOMPARE(srcKeys, (QStringList{"", "agents", "claude-plugin", "grok-bundled", "__none__"}));
+
+        // Filter by source prefix; totalCount stays unfiltered.
+        backend.setUpstreamSkillSource("agents");
+        QCOMPARE(backend.upstreamItems().size(), 2);
+        QCOMPARE(backend.upstreamTotalCount(), totalAll);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("source").toString(), QStringLiteral("agents"));
+
+        // Filter SKILL.md only within agents.
+        backend.setUpstreamSkillDocFilter("skill_md");
+        QCOMPARE(backend.upstreamItems().size(), 1);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("id").toString(), QStringLiteral("skill:agents--alpha/SKILL.md"));
+
+        // Filter Other (unprefixed skills).
+        backend.setUpstreamSkillDocFilter("");
+        backend.setUpstreamSkillSource("__none__");
+        for (const QVariant &v : backend.upstreamItems())
+            QVERIFY(!v.toMap().value("id").toString().contains("--"));
+
+        // Create a local override linked to skill:grok-bundled--gamma and verify 'linked' doc filter.
+        backend.setUpstreamSkillSource("");
+        const QString saved = backend.saveLocalEntry(
+            "ov-gamma", "override", "Override Gamma", "", "body", "override", "",
+            "skill:grok-bundled--gamma", "override", true, false, "skill");
+        QVERIFY(!saved.isEmpty());
+        backend.setUpstreamSkillDocFilter("linked");
+        QCOMPARE(backend.upstreamItems().size(), 1);
+        QCOMPARE(backend.upstreamItems().first().toMap().value("id").toString(), QStringLiteral("skill:grok-bundled--gamma/SKILL.md"));
+
+        // FTS5 body search ranks metadata match ahead of body-only match and combines with source filter.
+        backend.setUpstreamSkillDocFilter("");
+        backend.setUpstreamSearch("needleterm");
+        QCOMPARE(backend.upstreamItems().size(), 2);
+        QCOMPARE(backend.upstreamItems().at(0).toMap().value("id").toString(), QStringLiteral("skill:claude-plugin--beta/SKILL.md"));
+        QCOMPARE(backend.upstreamItems().at(1).toMap().value("id").toString(), QStringLiteral("skill:agents--alpha/ref.md"));
+        backend.setUpstreamSkillSource("agents");
+        QCOMPARE(backend.upstreamItems().size(), 1);
+        QCOMPARE(backend.upstreamItems().at(0).toMap().value("id").toString(), QStringLiteral("skill:agents--alpha/ref.md"));
+
+        // Direct openUpstreamBySlug clears active source/doc filters so target is visible.
+        backend.setUpstreamSkillDocFilter("skill_md");
+        QVERIFY(backend.openUpstreamBySlug("skill:grok-bundled--gamma/SKILL.md"));
+        QVERIFY(backend.upstreamSkillSource().isEmpty());
+        QVERIFY(backend.upstreamSkillDocFilter().isEmpty());
+
+        // Verify QML instantiates both new combo boxes cleanly.
+        Theme theme;
+        Translator translator;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("initialTab", QStringLiteral("upstream"));
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        QVERIFY(window != nullptr);
+        QVERIFY(item(window->contentItem(), "upstreamSkillSourceCombo") != nullptr);
+        QVERIFY(item(window->contentItem(), "upstreamSkillDocFilterCombo") != nullptr);
+    }
 };
 
 QTEST_MAIN(OpinionatedTests)

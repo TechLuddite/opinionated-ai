@@ -1202,7 +1202,11 @@ ApplicationWindow {
                                     id: upstreamSearchField
                                     objectName: "upstreamSearch"
                                     Layout.fillWidth: true
-                                    placeholderText: qsTr("Search upstream (FTS5)...")
+                                    placeholderText: backend.upstreamSection === "skills"
+                                        ? qsTr("Search skills (name, description, body)...")
+                                        : (backend.upstreamSection === "assets"
+                                            ? qsTr("Filter assets...")
+                                            : qsTr("Search upstream (FTS5)..."))
                                     text: backend.upstreamSearch
                                     onTextChanged: backend.upstreamSearch = text
                                 }
@@ -1276,6 +1280,54 @@ ApplicationWindow {
                                         textRole: "label"
                                         onActivated: function(idx) {
                                             backend.upstreamStatusFilter = model[idx].key
+                                        }
+                                    }
+                                }
+
+                                // Skills vendor/source + doc scope filters
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: backend.upstreamSection === "skills" && backend.hasSkills
+                                    spacing: 6
+
+                                    UiCombo {
+                                        objectName: "upstreamSkillSourceCombo"
+                                        Layout.fillWidth: true
+                                        visible: backend.upstreamSkillSources.length > 1
+                                        model: backend.upstreamSkillSources
+                                        textRole: "label"
+                                        currentIndex: {
+                                            for (let i = 0; i < backend.upstreamSkillSources.length; ++i) {
+                                                if (backend.upstreamSkillSources[i].key === backend.upstreamSkillSource)
+                                                    return i
+                                            }
+                                            return 0
+                                        }
+                                        onActivated: function(idx) {
+                                            if (idx >= 0 && idx < backend.upstreamSkillSources.length)
+                                                backend.upstreamSkillSource = backend.upstreamSkillSources[idx].key
+                                        }
+                                    }
+
+                                    UiCombo {
+                                        objectName: "upstreamSkillDocFilterCombo"
+                                        Layout.preferredWidth: backend.upstreamSkillSources.length > 1 ? 132 : -1
+                                        Layout.fillWidth: backend.upstreamSkillSources.length <= 1
+                                        model: [
+                                            { key: "", label: qsTr("All docs") },
+                                            { key: "skill_md", label: qsTr("SKILL.md only") },
+                                            { key: "linked", label: qsTr("Linked local") }
+                                        ]
+                                        textRole: "label"
+                                        currentIndex: {
+                                            for (let i = 0; i < model.length; ++i) {
+                                                if (model[i].key === backend.upstreamSkillDocFilter)
+                                                    return i
+                                            }
+                                            return 0
+                                        }
+                                        onActivated: function(idx) {
+                                            backend.upstreamSkillDocFilter = model[idx].key
                                         }
                                     }
                                 }
